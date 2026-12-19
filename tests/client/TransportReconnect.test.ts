@@ -26,6 +26,8 @@ vi.mock("../../src/client/Auth", () => ({
   // The rejoin frame is schema-validated on decode: token must be a UUID.
   getPlayToken: async () => "8f1d2c3e-4b5a-4c6d-8e7f-90a1b2c3d4e5",
 }));
+const broadcastFreshUserMe = vi.hoisted(() => vi.fn(async () => false));
+vi.mock("../../src/client/Cosmetics", () => ({ broadcastFreshUserMe }));
 vi.mock("../../src/client/LocalServer", () => ({
   LocalServer: class {},
 }));
@@ -40,6 +42,9 @@ vi.mock("../../src/client/Utils", () => ({
   translateText: (key: string, params?: Record<string, unknown>) =>
     params === undefined ? key : `${key} ${JSON.stringify(params)}`,
   homeHref: () => "/",
+  exitGame: vi.fn(() => {
+    window.location.href = "/";
+  }),
 }));
 
 import type { LobbyConfig } from "../../src/client/ClientGameRunner";
@@ -293,6 +298,21 @@ describe("Transport reconnect policy", () => {
       expect(showInGameConfirm.mock.calls[0][0]).toBe(
         `error_modal.connection_refused {"reason":"${reason}"}`,
       );
+      expect(broadcastFreshUserMe).not.toHaveBeenCalled();
+    });
+
+    it("re-reads the account when a warning refuses the join, and only then", () => {
+      broadcastFreshUserMe.mockClear();
+      FakeWebSocket.script = rejectAfter(
+        50,
+        CloseCode.WarningPending,
+        CloseReason.WarningPending,
+      );
+      connect();
+      vi.advanceTimersByTime(120_000);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(showInGameConfirm).toHaveBeenCalledOnce();
+      expect(broadcastFreshUserMe).toHaveBeenCalledOnce();
     });
 
     it.each([

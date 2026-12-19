@@ -11,7 +11,7 @@ import { StructureHighlightController } from "../controllers/StructureHighlightC
 import { ViewModeController } from "../controllers/ViewModeController";
 import { WarshipSelectionController } from "../controllers/WarshipSelectionController";
 import { GameStartingModal } from "../GameStartingModal";
-import { migrateLegacyGraphicsSettings } from "../GraphicsPresets";
+import { type Cleanup, on } from "../Lifecycle";
 import { MapRenderer } from "../render/gl";
 import { TransformHandler } from "../TransformHandler";
 import { UIState } from "../UIState";
@@ -21,6 +21,7 @@ import "../UserSettingModal";
 import type { UserSettingModal } from "../UserSettingModal";
 import { UserSettings } from "../UserSettings";
 import { GameView } from "../view";
+import { BottomHudTop } from "./BottomHudTop";
 import { FrameProfiler } from "./FrameProfiler";
 import { ActionableEvents } from "./layers/ActionableEvents";
 import { AlertFrame } from "./layers/AlertFrame";
@@ -225,12 +226,6 @@ export function createRenderer(
     };
   }
 
-  // Ran from the graphics modal's init() before that modal was folded into the
-  // settings modal's Graphics tab. Still game start, so a player who tuned
-  // their graphics before presets existed keeps that snapshot whether or not
-  // they ever open settings.
-  migrateLegacyGraphicsSettings(userSettings);
-
   const unitDisplay = document.querySelector("unit-display") as UnitDisplay;
   if (!(unitDisplay instanceof UnitDisplay)) {
     console.error("unit display not found");
@@ -374,6 +369,7 @@ export function createRenderer(
     gameRightSidebar,
     controlPanel,
     playerInfo,
+    new BottomHudTop(),
     winModal,
     newLobbyPrompt,
     replayPanel,
@@ -388,25 +384,56 @@ export function createRenderer(
     performanceOverlay,
   ];
 
+  const singletonLayers = new Set<Controller>([
+    eventsDisplay,
+    actionableEvents,
+    attacksDisplay,
+    chatDisplay,
+    buildMenu,
+    spawnTimer,
+    immunityTimer,
+    gameLeftSidebar,
+    unitDisplay,
+    gameRightSidebar,
+    controlPanel,
+    playerInfo,
+    winModal,
+    newLobbyPrompt,
+    replayPanel,
+    settingsModal,
+    playerPanel,
+    headsUpMessage,
+    multiTabModal,
+    inGamePromo,
+    tutorialPanel,
+    onboardingOverlay,
+    alertFrame,
+    performanceOverlay,
+  ]);
+
   return new GameRenderer(
     transformHandler,
     uiState,
     layers,
     performanceOverlay,
+    singletonLayers,
   );
 }
 
 export class GameRenderer {
   private layerTickState = new Map<Controller, { lastTickAtMs: number }>();
+  private layerDisposers = new Map<Controller, () => void>();
 
   constructor(
     public transformHandler: TransformHandler,
     public uiState: UIState,
     private layers: Controller[],
     private performanceOverlay: PerformanceOverlay,
+    private singletonLayers: ReadonlySet<Controller> = new Set(),
   ) {}
 
   private canvasSizeObserver: ResizeObserver | null = null;
+  private stopResize: Cleanup | null = null;
 
   private onResize = () => {
     this.transformHandler.updateCanvasBoundingRect();
@@ -417,9 +444,16 @@ export class GameRenderer {
       console.warn("Failed to preload sprites:", err),
     );
 
-    this.layers.forEach((l) => l.init?.());
+    this.layerDisposers.clear();
+    for (const l of this.layers) {
+      const disposer = l.init?.();
+      if (typeof disposer === "function") {
+        this.layerDisposers.set(l, disposer);
+      }
+    }
 
-    window.addEventListener("resize", this.onResize);
+    this.stopResize?.();
+    this.stopResize = on(window, "resize", this.onResize);
     this.canvasSizeObserver = this.transformHandler.observeCanvasSize();
 
     //show whole map on startup
@@ -427,9 +461,25 @@ export class GameRenderer {
   }
 
   dispose() {
-    window.removeEventListener("resize", this.onResize);
+    this.stopResize?.();
+    this.stopResize = null;
     this.canvasSizeObserver?.disconnect();
     this.canvasSizeObserver = null;
+    for (const layer of this.layers) {
+      try {
+        if (this.layerDisposers.has(layer)) {
+          const disposer = this.layerDisposers.get(layer)!;
+          this.layerDisposers.delete(layer);
+          disposer();
+        } else if (this.singletonLayers.has(layer)) {
+          continue;
+        } else {
+          layer.dispose?.();
+        }
+      } catch (e) {
+        console.error("Failed to dispose HUD layer:", e);
+      }
+    }
   }
 
   tick() {

@@ -7,6 +7,7 @@ import {
 import { adjustForTeams } from "@openfront/engine-lib/game/TeamAssignment";
 import { CloseCode, CloseReason } from "@openfront/shared/CloseCodes";
 import { GameEnv } from "@openfront/shared/configuration/Env";
+import type { PlayerCardRefs } from "@openfront/shared/PlayerCardSchemas";
 import { generateID, replacer } from "@openfront/shared/SharedUtil";
 import {
   ClientMessage,
@@ -17,6 +18,8 @@ import {
   MAX_HOSTED_LOBBY_PLAYERS,
   MIN_HOSTED_LOBBY_AUTO_START_MS,
   MIN_HOSTED_LOBBY_PLAYERS,
+  parseClientAnonymize,
+  ScheduledPublicGameTypeSchema,
   ServerErrorMessage,
 } from "@openfront/shared/WireSchemas";
 import {
@@ -44,6 +47,7 @@ import { GameManager } from "./GameManager";
 import { registerGamePreviewRoute } from "./GamePreviewRoute";
 import { GamePhase, type GameServer } from "./GameServer";
 import {
+  clientAuth,
   isSteamAuthenticated,
   type JoinVerifyResponse,
   planJoinVerify,
@@ -51,7 +55,12 @@ import {
 } from "./JoinVerify";
 import { getUserMe, userMeFailureClose, verifyClientToken } from "./jwt";
 import { levelBadgeForPlayer } from "./LevelBadge";
-import { payForLobbyQueue, queueListedLobby } from "./LobbyQueuePayment";
+import { boostScheduledLobby } from "./LobbyBoost";
+import {
+  payForLobbyQueue,
+  payForMapBoost,
+  queueListedLobby,
+} from "./LobbyQueuePayment";
 import { logger } from "./Logger";
 import { registerPlayerProfileRoute } from "./PlayerProfileRoute";
 import { resolveVerifiedJoin } from "./Privilege";
@@ -531,6 +540,59 @@ export async function startWorker() {
     res.status(outcome.status).json(outcome.body);
   });
 
+  // A player in a scheduled public lobby pays (plutonium, charged by the API
+  // with their token) to move it to the front of its queue, right behind the
+  // lobby that's counting down.
+  app.post("/api/game/:id/boost", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader?.startsWith("Bearer ")) {
+      return res.status(400).json({ error: "Authorization header required" });
+    }
+    const token = authHeader.substring("Bearer ".length);
+    const auth = await verifyClientToken(token);
+    if (auth.type !== "success") {
+      return res.status(401).json({ error: "Invalid token" });
+    }
+
+    const game = gm.game(req.params.id);
+    if (game === null) {
+      return res.status(404).json({ error: "Game not found" });
+    }
+    const queue = ScheduledPublicGameTypeSchema.safeParse(
+      game.gameInfo().publicGameType,
+    );
+    const outcome = await boostScheduledLobby(
+      {
+        hasConnectedClient: (id) => game.hasConnectedClient(id),
+        isScheduledLobby: () =>
+          queue.success &&
+          game.isPublic() &&
+          game.phase() === GamePhase.Lobby &&
+          !game.hasStarted(),
+        boostBlockedFor: (id) => game.boostBlockedFor(id),
+        boostHeldFor: (id) => game.boostHeldFor(id),
+        startsAt: () => game.gameInfo().startsAt,
+        wouldMoveUp: () =>
+          queue.success && lobbyService.boostWouldMove(game.id, queue.data),
+        reserveBoost: (id) => game.reserveBoost(id),
+        releaseBoost: () => game.releaseBoost(),
+        holdBoostForPayer: () => game.holdBoostForPayer(),
+        boost: () => game.boost(),
+      },
+      auth.persistentId,
+      // Dev has no payment backend; skip the charge, like the queue route.
+      ServerEnv.env() === GameEnv.Dev
+        ? async () => ({ type: "success" })
+        : () => payForMapBoost(token, game.id),
+    );
+    if (outcome.status === 502) {
+      log.warn("map boost payment failed", { gameID: game.id });
+    } else if (outcome.status === 200) {
+      log.info("public lobby boosted", { gameID: game.id });
+    }
+    res.status(outcome.status).json(outcome.body);
+  });
+
   // Singleplayer games run in the browser; the client beats here once a
   // minute so the worker can export how many are in progress (see
   // SingleplayerPresence). The id is client-minted and routes here by hash,
@@ -712,11 +774,15 @@ export async function startWorker() {
         // Gate the join and screen the display name in one API call: status
         // is the Turnstile verdict, and the response carries the
         // display-ready (username, clanTag) pair, so a banned name is never
-        // visible — not even in the lobby. Turnstile gates the FIRST join
-        // only: an already-admitted player who reconnects or refreshes must
-        // not be re-challenged — their original token is single-use and was
-        // already redeemed — so the token is omitted for them and the API
-        // runs the name check alone (an omitted token is always approved).
+        // visible — not even in the lobby. The API handles three modes:
+        // - `token`: Turnstile siteverify + name check (first joins with a
+        //   token; an approved account join also issues/refreshes a 6h pass).
+        // - `pass`: checks for an active 6h Turnstile pass for
+        //   `(persistentId, ip)` + name check (signed-in account first joins
+        //   that omit a token).
+        // - `readmit`: name check alone (Steam-authenticated first joins, and
+        //   already-admitted reconnects whose single-use token was already
+        //   redeemed).
         // Re-admits only call out when the verdict could matter (pre-start,
         // with a changed identity); otherwise the reconnect proceeds with
         // zero API calls, keeping mass reconnects at game start off the
@@ -733,12 +799,15 @@ export async function startWorker() {
         if (ServerEnv.env() !== GameEnv.Dev) {
           const stored = game?.storedIdentity(persistentId) ?? null;
           const steamAuthed = isSteamAuthenticated(claims);
+          const accountAuthed = clientAuth(claims) === "account";
           // SECURITY: the reject/skip/verify split (first joins must
-          // present a token, only re-admits may omit it) lives in
-          // planJoinVerify — see its doc comment. Steam-authenticated first
-          // joins are the one sanctioned null-token first join: Steam
-          // ownership (a signed, unforgeable provider="steam" claim) stands
-          // in for the bot check, and the name check still runs.
+          // present a token, Steam auth, or an eligible account pass; only
+          // re-admits may skip) lives in planJoinVerify — see its doc comment.
+          // Null-token first joins are sanctioned only for Steam-authenticated
+          // joins (mode "readmit": signed provider="steam" claim stands in for
+          // the bot check, name check still runs) and account-authenticated
+          // joins (mode "pass": API verifies an active 6h pass for
+          // persistentId + ip and runs the name check).
           const plan = planJoinVerify({
             isReadmit,
             gameStarted: game?.hasStarted() ?? false,
@@ -748,6 +817,7 @@ export async function startWorker() {
               stored.username === clientMsg.username &&
               stored.clanTag === (clientMsg.clanTag ?? null),
             steamAuthed,
+            accountAuthed,
           });
           if (steamAuthed && !isReadmit) {
             log.info(
@@ -764,12 +834,19 @@ export async function startWorker() {
             return;
           }
           if (plan.action === "verify") {
+            if (plan.mode === "pass") {
+              log.info("Account-authed join: verifying 6h Turnstile pass", {
+                persistentID: persistentId,
+                gameID: clientMsg.gameID,
+              });
+            }
             const verdict = await verifyJoin(
               ip,
               plan.token,
               clientMsg.username,
               clientMsg.clanTag ?? null,
               persistentId,
+              plan.mode,
             );
             if (verdict.status === "approved" || verdict.status === "error") {
               admissionGuard.markAdmittedIfNeeded();
@@ -785,12 +862,18 @@ export async function startWorker() {
               log.warn("Unauthorized: Turnstile token rejected", {
                 persistentID: persistentId,
                 gameID: clientMsg.gameID,
+                mode: plan.mode,
                 reason: resolved.reason,
                 ...(resolved.errorCodes !== undefined && {
                   errorCodes: resolved.errorCodes,
                 }),
               });
-              ws.close(CloseCode.Unauthorized, CloseReason.TurnstileFailed);
+              ws.close(
+                CloseCode.Unauthorized,
+                plan.mode === "pass"
+                  ? CloseReason.TurnstilePassRequired
+                  : CloseReason.TurnstileFailed,
+              );
               return;
             }
             username = resolved.username;
@@ -819,8 +902,17 @@ export async function startWorker() {
         // the verify was skipped, no identity update is passed: the stored
         // identity was screened at admission and must not be clobbered by
         // the coarser local fallback.
-        // If successful, skip the rest of the join authorization.
+        // If the pre-start reconnect introduces a new non-null clanTag, defer
+        // rejoin until getUserMe + resolveClanTag verify clan ownership.
+        const currentGame = gm.game(clientMsg.gameID);
+        const needsClanOwnershipCheck = needsPreStartClanOwnershipCheck({
+          verifySkipped,
+          gameStarted: currentGame?.hasStarted() ?? false,
+          stored: currentGame?.storedIdentity(persistentId) ?? null,
+          incomingClanTag: clanTag,
+        });
         if (
+          !needsClanOwnershipCheck &&
           gm.rejoinClient(
             ws,
             persistentId,
@@ -837,7 +929,10 @@ export async function startWorker() {
         let friends: string[] = [];
         let ownedClanTags: string[] = [];
         let trusted = false;
+        let warned = false;
+        let scenarioEditor = false;
         let levelBadge: LevelBadge | undefined;
+        let cardRefs: PlayerCardRefs | null | undefined;
         let accountUsername:
           | {
               username?: string | null;
@@ -858,11 +953,26 @@ export async function startWorker() {
           // Verify token and get player permissions
           const result = await getUserMe(clientMsg.token);
           if (result.type === "error") {
+            const { code, reason } = userMeFailureClose(result);
+            if (
+              needsClanOwnershipCheck &&
+              code !== CloseCode.Unauthorized &&
+              !isSocketClosed(ws) &&
+              gm.rejoinClient(ws, persistentId, clientMsg.gameID, 0)
+            ) {
+              log.warn(
+                "Account lookup failed on pre-start clan change; reattached with stored identity",
+                {
+                  persistentID: persistentId,
+                  gameID: clientMsg.gameID,
+                },
+              );
+              return;
+            }
             log.warn(`Unauthorized: ${result.message}`, {
               persistentID: persistentId,
               gameID: clientMsg.gameID,
             });
-            const { code, reason } = userMeFailureClose(result);
             admissionGuard.rollback();
             ws.close(code, reason);
             return;
@@ -870,15 +980,18 @@ export async function startWorker() {
           if (isSocketClosed(ws)) {
             return;
           }
+          warned = result.response.pendingWarnings.length > 0;
           flares = result.response.player.flares;
           publicId = result.response.player.publicId;
           friends = result.response.player.friends;
           ownedClanTags = result.response.player.clans?.map((c) => c.tag) ?? [];
           accountUsername = result.response.player;
           trusted = result.response.player.trustTier === "trusted";
+          scenarioEditor = result.response.player.scenarioEditor === true;
           // Display-only: the roster badge comes from this lookup alone, never
           // from the join message. None when the player hides their level.
           levelBadge = levelBadgeForPlayer(result.response.player);
+          cardRefs = result.response.player.card;
 
           if (allowedFlares !== undefined) {
             const allowed =
@@ -909,6 +1022,29 @@ export async function startWorker() {
           });
         }
         const resolvedClanTag = resolution.tag;
+
+        if (
+          needsClanOwnershipCheck &&
+          gm.rejoinClient(ws, persistentId, clientMsg.gameID, 0, {
+            username,
+            clanTag: resolvedClanTag,
+          })
+        ) {
+          return;
+        }
+
+        // After the last rejoin: a player reconnecting to a game they are in
+        // keeps their seat. From the lookup rather than the token, which can
+        // be 15 minutes old, so acknowledging lets the player straight in.
+        if (warned) {
+          log.info("Join refused: warning not acknowledged", {
+            persistentID: persistentId,
+            gameID: clientMsg.gameID,
+          });
+          admissionGuard.rollback();
+          ws.close(CloseCode.WarningPending, CloseReason.WarningPending);
+          return;
+        }
 
         const cosmeticResult = privilegeRefresher
           .get()
@@ -948,6 +1084,15 @@ export async function startWorker() {
           );
         }
 
+        const { anonymized, hideClanTagInTeams, hideCard } =
+          parseClientAnonymize(clientMsg.cosmetics?.anonymize);
+        if (anonymized) {
+          levelBadge = undefined;
+          if (cosmeticResult.cosmetics.verified) {
+            delete cosmeticResult.cosmetics.verified;
+          }
+        }
+
         // Create client and add to game
         const client = new Client(
           generateID(),
@@ -967,6 +1112,13 @@ export async function startWorker() {
           clientMsg.platform,
           clientMsg.device,
           levelBadge,
+          privilegeRefresher
+            .get()
+            .resolveCard(flares ?? [], cardRefs, publicId),
+          scenarioEditor,
+          anonymized,
+          hideClanTagInTeams,
+          hideCard,
         );
 
         const joinResult = gm.joinClient(client, clientMsg.gameID);
@@ -1093,14 +1245,22 @@ export function getListingEligibilityError(
   if (game.hasHostCheats()) {
     return "listing_host_cheats_enabled";
   }
+  if (game.gameConfig.crowdControl === true) {
+    return "listing_crowd_control_enabled";
+  }
+  // A scenario lobby seats exactly its nations, whatever the dialog asks.
+  const requested = game.hasScenario() ? undefined : maxPlayers;
   const cap =
-    maxPlayers ?? (game.isListed() ? undefined : game.gameConfig.maxPlayers);
+    requested ?? (game.isListed() ? undefined : game.gameConfig.maxPlayers);
   if (cap !== undefined) {
     const effectiveCap =
       game.gameConfig.gameMode === GameMode.Team
         ? adjustForTeams(cap, game.gameConfig.playerTeams)
         : cap;
-    if (effectiveCap <= game.numPlayers()) {
+    const currentOrProjected = game.isListed()
+      ? game.numPlayers()
+      : game.projectedPlayerCountForMaxPlayers(effectiveCap);
+    if (effectiveCap <= currentOrProjected) {
       return "listing_max_players_too_low";
     }
     if (effectiveCap > MAX_HOSTED_LOBBY_PLAYERS) {
@@ -1108,4 +1268,22 @@ export function getListingEligibilityError(
     }
   }
   return null;
+}
+
+// Returns true when a pre-start reconnect introduces a new non-null clanTag
+// that must be checked against ownedClanTags via resolveClanTag() before
+// rejoinClient() can apply it.
+export function needsPreStartClanOwnershipCheck(opts: {
+  verifySkipped: boolean;
+  gameStarted: boolean;
+  stored: { username: string; clanTag: string | null } | null;
+  incomingClanTag: string | null;
+}): boolean {
+  if (opts.verifySkipped || opts.gameStarted || opts.stored === null) {
+    return false;
+  }
+  return (
+    opts.incomingClanTag !== null &&
+    opts.incomingClanTag !== opts.stored.clanTag
+  );
 }

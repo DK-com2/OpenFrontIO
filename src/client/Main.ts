@@ -1,5 +1,8 @@
+// First: before any component module fetches the catalog.
+import "./ExpectExperiments";
 import { GAME_ID_REGEX } from "@openfront/engine-api/Schemas";
 import {
+  clientAuth,
   isRewardClaimable,
   UserMeResponse,
 } from "@openfront/shared/ApiSchemas";
@@ -8,6 +11,7 @@ import { GameEnv } from "@openfront/shared/configuration/Env";
 import { EventBus } from "@openfront/shared/EventBus";
 import { toWireGameStartInfo } from "@openfront/shared/SharedUtil";
 import {
+  encodeClientAnonymize,
   GameInfo,
   GameRecord,
   GroupTokenEvent,
@@ -21,6 +25,7 @@ import { responseHasLinkedIdentity } from "./AccountIdentity";
 import { adGatekeeper } from "./AdGatekeeper";
 import { loadAdmiral, onAdmiralMeasured } from "./Admiral";
 import { wasAdmitted } from "./AdmittedLobbies";
+import { analyticsSession, startAnalyticsSession } from "./AnalyticsSession";
 import {
   getUserMe,
   invalidateUserMe,
@@ -32,6 +37,7 @@ import {
   reauthAfterPortalChange,
   retrySteamSignIn,
   userAuth,
+  type UserAuth,
 } from "./Auth";
 import {
   bootInterruptsAllowed,
@@ -41,11 +47,12 @@ import {
   giftEndingStringsReady,
   joinOwnsInFlightFlag,
   lapseShownAfterDispatch,
-  nextBootInterrupt,
+  nextBootInterruptResolvingSkinDrop,
   parseClaimPromptStore,
   renewalPushedDueThisLaunch,
   renewalPushedOf,
   renewalPushedStringsReady,
+  promotionsPromptDueThisLaunch,
   reportThanksDueThisLaunch,
   reportThanksStringsReady,
   runBootInterrupt,
@@ -57,6 +64,8 @@ import {
   fetchCosmetics,
   getPlayerCosmeticsRefs,
   handlePurchaseReturn,
+  resolveCosmetics,
+  selectedPatternNameFor,
   subscriptionTier,
   translateCosmetic,
 } from "./Cosmetics";
@@ -64,6 +73,7 @@ import {
   consumeCreatorCodePath,
   resumePendingCreatorCode,
 } from "./CreatorCode";
+import { crowdControl } from "./crowdcontrol/CrowdControlService";
 import { desktopPresence, type PresencePayload } from "./DesktopPresence";
 import { subscribeDesktopSessionRecovery } from "./DesktopSessionRecovery";
 import {
@@ -87,11 +97,13 @@ import {
 } from "./GameModeSelector";
 import { gamePortal } from "./GamePortal";
 import { GameStartingModal } from "./GameStartingModal";
+import { reportStalePages } from "./GraphicsCrashMarker";
 import { syncHashedEmail } from "./HashedEmail";
 import type { HelpModal } from "./HelpModal";
 import "./HomepagePromos";
-import type { HomepagePromos } from "./HomepagePromos";
 import type { HostLobbyModal as HostPrivateLobbyModal } from "./HostLobbyModal";
+import { applyHudOpacity } from "./HudOpacity";
+import { applyHudScale } from "./HudScale";
 import { showInGameAlert, showInGameConfirm } from "./InGameModal";
 import type { JoinLobbyModal } from "./JoinLobbyModal";
 // The LangSelector class is used as a type; retain this for registration.
@@ -155,9 +167,24 @@ import {
 import type { SteamLinkModal } from "./SteamLinkModal";
 import { steamNoticeDue, steamNoticeStringsReady } from "./SteamNotices";
 import { steamSDK } from "./SteamSDK";
+import {
+  showSteamSkinDrop,
+  steamSkinDropDueThisLaunch,
+  steamSkinDropWhenClean,
+  steamSkinDropStringsReady,
+  stillSignedInAs,
+  unseenSteamSkinDrop,
+} from "./SteamSkinDrop";
+import type { SteamSkinDropModal } from "./SteamSkinDropModal";
 import type { StoreModal } from "./Store";
 import { initTelemetry } from "./Telemetry";
 import type { TokenLoginModal } from "./TokenLoginModal";
+import {
+  clearTurnstilePass,
+  hasValidTurnstilePass,
+  readTurnstilePassTimestamp,
+  recordTurnstilePass,
+} from "./TurnstilePass";
 import {
   requestTurnstileToken,
   resolveTurnstileToken,
@@ -167,16 +194,30 @@ import {
   type TurnstileToken,
 } from "./TurnstileToken";
 // Before the first userMeResponse, for the modals that load after it.
-import "./UserMeBroadcast";
+import { loadExperiments } from "./Experiments";
 import { classicReplayHref } from "./replay/ReplayEntry";
-import { parseReplayViewerHash } from "./replay/ReplayViewerRoute";
+import {
+  parseReplayViewerFollow,
+  parseReplayViewerHash,
+} from "./replay/ReplayViewerRoute";
+import type { ScenarioEditor } from "./scenario/ScenarioEditor";
+import {
+  parseScenarioEditorHash,
+  scenarioEditorAvailable,
+} from "./scenario/ScenarioEditorRoute";
 import { tabAttention } from "./TabAttention";
+import "./UserMeBroadcast";
 // The UsernameInput class is used as a type; retain this for registration.
 // oxlint-disable-next-line import/no-duplicates -- Required custom-element registration.
 import "./UsernameInput";
+import {
+  promotionsPromptDue,
+  promotionsPromptStringsReady,
+} from "./Promotions";
 import { UsernameInput } from "./UsernameInput";
 import { UserSettings } from "./UserSettings";
 import "./components/BannedModal";
+import "./components/WarningModal";
 import "./components/DesktopStatusBar";
 import "./components/MarketingConsentToast";
 import "./components/PurchaseNudgeModal";
@@ -186,9 +227,11 @@ import {
   installSafariPinchZoomBlocker,
 } from "./utilities/DisableSafariPinchZoom";
 import { playerProfileRouteArgs } from "./utilities/PlayerProfileUrl";
+import { applyReducedMotion } from "./utilities/ReducedMotion";
 import {
   apexPathFor,
   currentPagePath,
+  exitGame,
   flushReloadToast,
   homeHref,
   incrementGamesPlayed,
@@ -331,6 +374,13 @@ class Client {
   private lobbyHandle: JoinLobbyResult | null = null;
   /** The game the replay viewer is showing, once it has replaced the menu. */
   private replayViewerID: string | null = null;
+  /**
+   * The scenario editor once it has replaced the menu: the element, or the
+   * draft it opens while its chunk loads.
+   */
+  private scenarioEditor: Pick<ScenarioEditor, "draftId"> | null = null;
+  /** A join closed the scenario editor; the menu is gone. */
+  private menuGoneForJoin = false;
   private eventBus: EventBus = new EventBus();
 
   private currentUrl: string | null = null;
@@ -339,6 +389,18 @@ class Client {
 
   private hostModal: HostPrivateLobbyModal;
   private joinModal: JoinLobbyModal;
+  private readonly gamePortal = gamePortal;
+  private activeJoinAbortController: AbortController | null = null;
+
+  private get joinLobbyModal(): JoinLobbyModal {
+    const modal = this.loadedJoinModal();
+    if (modal) return modal;
+    return {
+      closeWithoutLeaving: () => {},
+      close: () => {},
+    } as unknown as JoinLobbyModal;
+  }
+
   private gameModeSelector: GameModeSelector;
   private userSettings: UserSettings = new UserSettings();
   private storeModal: StoreModal;
@@ -415,10 +477,12 @@ class Client {
     // URL, so take the value while it is still the URL we were served at.
     // See PagePin.ts.
     capturePagePin();
-    document.documentElement.style.setProperty(
-      "--hud-opacity",
-      String(this.userSettings.hudOpacity()),
-    );
+    // Same reason: the session's entry (join link, creator link) is read from
+    // the URL the page was served at.
+    startAnalyticsSession();
+    applyHudOpacity(this.userSettings.hudOpacity());
+    applyHudScale(this.userSettings);
+    applyReducedMotion(this.userSettings);
 
     flushReloadToast();
 
@@ -510,6 +574,18 @@ class Client {
       tag: "leaderboard-modal",
       pageId: "page-leaderboard",
     });
+    modalRouter.register("scenarios", {
+      tag: "scenario-browser-modal",
+      pageId: "page-scenarios",
+    });
+    // Only the Steam app offers the editor; elsewhere its links are
+    // unknown modals, which the router strips.
+    if (scenarioEditorAvailable()) {
+      modalRouter.register("scenario-editor", {
+        tag: "scenario-editor-modal",
+        pageId: "page-scenario-editor",
+      });
+    }
     modalRouter.register("clan", { tag: "clan-modal", pageId: "page-clan" });
     modalRouter.register("account", {
       tag: "account-modal",
@@ -530,7 +606,7 @@ class Client {
     // The canonical profile link, `/player/<id>` (see playerProfileUrl).
     modalRouter.registerPath("profile", playerProfileRouteArgs);
     modalRouter.register("help", { tag: "help-modal", pageId: "page-help" });
-    modalRouter.register("news", { tag: "news-modal", pageId: "page-news" });
+    modalRouter.register("news", { tag: "news-modal" });
     modalRouter.register("language", {
       tag: "language-modal",
       pageId: "page-language",
@@ -572,16 +648,41 @@ class Client {
     // versioned replay shells: the replay host may not be on the Turnstile
     // site key's domain allowlist, so rendering the widget there just fails —
     // and replays never send a token anyway (see getTurnstileToken below).
-    const turnstilePrefetch =
-      isSteamShell() || isReplayShellHost(window.location.hostname)
-        ? null
-        : getTurnstileToken();
-    // A prefetch that fails is not an error anyone has asked about yet: the
-    // join path drops it and fetches once more (see getTurnstileToken below),
-    // and only that attempt alerts. Mark it handled here so a boot-time
-    // rejection nobody is awaiting yet does not surface as an unhandled one.
-    turnstilePrefetch?.catch(() => {});
-    this.turnstileTokenPromise = turnstilePrefetch;
+    // Also skip for returning accounts that already hold a valid 6h pass hint.
+    this.turnstileTokenPromise = null;
+    if (
+      !isSteamShell() &&
+      !isReplayShellHost(window.location.hostname) &&
+      !this.gamePortal.isOnGamePortal()
+    ) {
+      void userAuth()
+        .then((auth) => {
+          if (
+            auth !== false &&
+            clientAuth(auth.claims) === "account" &&
+            hasValidTurnstilePass(auth.claims.sub)
+          ) {
+            return;
+          }
+          if (
+            this.turnstileTokenPromise === null &&
+            !this.joinInFlight &&
+            this.lobbyHandle === null
+          ) {
+            const prefetch = getTurnstileToken(undefined, {
+              abortOnInteractive: true,
+            });
+            // A prefetch that fails is not an error anyone has asked about yet:
+            // the join path drops it and fetches once more (see getTurnstileToken
+            // below), and only that attempt alerts. Mark it handled here so a
+            // boot-time rejection nobody is awaiting yet does not surface as an
+            // unhandled one.
+            prefetch.catch(() => {});
+            this.turnstileTokenPromise = prefetch;
+          }
+        })
+        .catch(() => {});
+    }
 
     // Wait for components to render before setting version
     await customElements.whenDefined("mobile-nav-bar");
@@ -623,9 +724,15 @@ class Client {
 
     window.addEventListener("beforeunload", async () => {
       console.log("Browser is closing");
-      if (this.replayViewerID !== null) {
-        // Leaving the replay viewer always navigates, so the same applies:
-        // nothing else clears the in-game signal it set.
+      if (
+        this.replayViewerID !== null ||
+        this.scenarioEditor !== null ||
+        this.menuGoneForJoin
+      ) {
+        // Leaving the replay viewer or the scenario editor always navigates,
+        // so the same applies: nothing else clears the in-game signal they set.
+        // menuGoneForJoin: a join closed the editor and goes home without
+        // reaching a lobby, so neither the editor nor lobbyHandle is left.
         setInGameSignal(false);
       }
       if (this.lobbyHandle !== null) {
@@ -676,8 +783,7 @@ class Client {
       // A rejected handshake (Turnstile alerts then rejects) never assigns
       // lobbyHandle, so nothing downstream clears the "lobby" presence
       // emitted at the top of the join -- friends would keep being offered a
-      // Join into a lobby the player never entered. Re-throw so the failure
-      // still surfaces exactly as it does today.
+      // Join into a lobby the player never entered.
       void this.handleJoinLobby(event).catch((error) => {
         this.resetPresenceToMenu();
         // joinInFlight has exactly the same problem: set when the join
@@ -687,8 +793,12 @@ class Client {
         // superseded cannot clear the flag its successor is relying on.
         if (joinOwnsInFlightFlag(this.mostRecentJoinEvent, event.timeStamp)) {
           this.joinInFlight = false;
+          // The join closed the scenario editor, which had replaced the
+          // menu: nothing is left on the page, so leave as a game does
+          // (back to the editor, for its test play).
+          if (this.menuGoneForJoin) exitGame();
         }
-        throw error;
+        console.warn("join-lobby failed:", error);
       });
     });
     document.addEventListener("leave-lobby", this.handleLeaveLobby.bind(this));
@@ -825,10 +935,14 @@ class Client {
       refreshUserMe: broadcastFreshUserMe,
     });
     setPurchaseAccountRefresh(broadcastFreshUserMe);
+    crowdControl().resume();
     // Before the first userMeResponse below, which starts the first drain.
     watchPlayPurchases();
 
+    // Counts onUserMe runs: a later one makes its own choice of interrupt.
+    let userMeRuns = 0;
     const onUserMe = async (userMeResponse: UserMeResponse | false) => {
+      const run = ++userMeRuns;
       if (gamePortal.isOnGamePortal()) {
         void updatePortalNavButton();
       } else {
@@ -856,6 +970,12 @@ class Client {
         });
         adGatekeeper.start();
       }
+      // Once per page load; later broadcasts are no-ops. With ads off there is
+      // no adblock reading to wait for.
+      analyticsSession().playerKnown(
+        userMeResponse === false ? undefined : isAdFree,
+        window.adsEnabled ? adGatekeeper : null,
+      );
       // Before the dispatch: <username-input> reads this store when it picks
       // the lapse notice's wording, and the record has to be current by then.
       const grantStoreBefore = parseSteamGrantStore(
@@ -939,12 +1059,13 @@ class Client {
         // still sees a pristine URL — the join only rewrites it once
         // lobbyHandle.join resolves — so without it the confirm opens on top
         // of a game that is starting.
-        const cleanHomepage = bootInterruptsAllowed(
-          window.location,
-          isDesktopShell(),
-          { joinInFlight: this.joinInFlight, lobbyHandle: this.lobbyHandle },
-          getDesktopUpdateState(),
-        );
+        const homepageIsClean = () =>
+          bootInterruptsAllowed(
+            window.location,
+            isDesktopShell(),
+            { joinInFlight: this.joinInFlight, lobbyHandle: this.lobbyHandle },
+            getDesktopUpdateState(),
+          );
 
         // One interrupt per boot, chosen by the ordering in BootInterrupts —
         // not by which branch happens to be written first here.
@@ -959,46 +1080,83 @@ class Client {
           isSteamShell(),
           Date.now(),
         );
+        // The skin popup needs the catalog, which is read only when that
+        // popup is the one to show, so every other player and every notice
+        // that outranks it skips the request. The page is checked again once
+        // it lands: a join can start during the fetch, and a later run (a lost
+        // session, a new sign-in) or another account makes this one stale.
+        const homepageStillThisProfile = () =>
+          homepageIsClean() && userMeRuns === run && stillSignedInAs(publicId);
+        const unseenDrop = unseenSteamSkinDrop(
+          userMeResponse.steamSkinDrop,
+          userMeResponse.noticesSeen ?? [],
+        );
         const paid = paidFactsOf(userMeResponse);
-        const interrupt = nextBootInterrupt({
-          cleanHomepage,
-          usernameStatus,
-          username,
-          usernameBase,
-          lapseNoticeDue: lapseShown,
-          grantWelcomeDue: steamGrantWelcomeDue(
-            grantStoreAfterDispatch,
-            userMeResponse,
-            Date.now(),
-          ),
-          grantEndedDue: steamGrantEndedDue(
-            grantStoreAfterDispatch,
-            userMeResponse,
-            Date.now(),
-          ),
-          grantStringsReady: steamGrantStringsReady(translateText),
-          giftEndingDue: giftEndingDue(
-            grantStoreAfterDispatch,
-            userMeResponse,
-            Date.now(),
-          ),
-          giftEndingStringsReady: giftEndingStringsReady(translateText),
-          renewalPushedDue: renewalPushedDueThisLaunch(userMeResponse),
-          renewalPushedStringsReady: renewalPushedStringsReady(translateText),
-          steamNotice,
-          steamNoticeStringsReady: steamNoticeStringsReady(translateText),
-          // Held rewards can't be claimed yet: on their own they'd open the
-          // popup every boot with nothing to do.
-          rewardCount: rewards.filter(isRewardClaimable).length,
-          claimPromptDue: claimPromptDue(claimStore, Date.now(), publicId),
-          claimStringsReady: claimPromptStringsReady(translateText),
-          // Not every caller's response went through the schema default.
-          reportThanksDue: reportThanksDueThisLaunch(
-            userMeResponse.pendingMessages ?? [],
-            publicId,
-          ),
-          reportThanksStringsReady: reportThanksStringsReady(translateText),
-        });
+        const { interrupt, steamSkinDrop } =
+          await nextBootInterruptResolvingSkinDrop(
+            {
+              // A warning has the screen until it is acknowledged.
+              cleanHomepage:
+                homepageStillThisProfile() &&
+                (userMeResponse.pendingWarnings ?? []).length === 0,
+              usernameStatus,
+              username,
+              usernameBase,
+              lapseNoticeDue: lapseShown,
+              grantWelcomeDue: steamGrantWelcomeDue(
+                grantStoreAfterDispatch,
+                userMeResponse,
+                Date.now(),
+              ),
+              grantEndedDue: steamGrantEndedDue(
+                grantStoreAfterDispatch,
+                userMeResponse,
+                Date.now(),
+              ),
+              grantStringsReady: steamGrantStringsReady(translateText),
+              giftEndingDue: giftEndingDue(
+                grantStoreAfterDispatch,
+                userMeResponse,
+                Date.now(),
+              ),
+              giftEndingStringsReady: giftEndingStringsReady(translateText),
+              renewalPushedDue: renewalPushedDueThisLaunch(userMeResponse),
+              renewalPushedStringsReady:
+                renewalPushedStringsReady(translateText),
+              steamNotice,
+              steamNoticeStringsReady: steamNoticeStringsReady(translateText),
+              // Held rewards can't be claimed yet: on their own they'd open the
+              // popup every boot with nothing to do.
+              rewardCount: rewards.filter(isRewardClaimable).length,
+              claimPromptDue: claimPromptDue(claimStore, Date.now(), publicId),
+              claimStringsReady: claimPromptStringsReady(translateText),
+              // Not every caller's response went through the schema default.
+              reportThanksDue: reportThanksDueThisLaunch(
+                userMeResponse.pendingMessages ?? [],
+                publicId,
+              ),
+              reportThanksStringsReady: reportThanksStringsReady(translateText),
+              steamSkinDropDue:
+                unseenDrop !== null &&
+                steamSkinDropDueThisLaunch(publicId, unseenDrop.notice),
+              steamSkinDropStringsReady:
+                steamSkinDropStringsReady(translateText),
+              promotionsPromptDue: promotionsPromptDueThisLaunch(
+                promotionsPromptDue(this.userSettings, isSteamShell()),
+              ),
+              promotionsPromptStringsReady:
+                promotionsPromptStringsReady(translateText),
+            },
+            () =>
+              steamSkinDropWhenClean(
+                publicId,
+                unseenDrop,
+                homepageStillThisProfile,
+                fetchCosmetics,
+                (cosmetics) =>
+                  resolveCosmetics(cosmetics, userMeResponse, null),
+              ),
+          );
         // Only the payer's welcome names a daily amount, so only it waits on
         // the catalog.
         const catalog =
@@ -1025,18 +1183,20 @@ class Client {
             grantStore: grantStoreAfterDispatch,
             publicId,
             steamNotice,
+            steamSkinDrop,
             paid,
             renewalPushed: renewalPushedOf(userMeResponse),
           },
           {
             translate: translateText,
-            confirm: (body, heading, confirmText) =>
+            confirm: (body, heading, confirmText, cancelText) =>
               showInGameConfirm(body, {
                 heading,
                 // The dialog offers "danger" and "warning" only, and neither
                 // of these is a danger.
                 variant: "warning",
                 confirmText,
+                ...(cancelText !== undefined ? { cancelText } : {}),
               }),
             alert: async (body, heading) => {
               await showInGameAlert(body, { heading });
@@ -1075,6 +1235,24 @@ class Client {
               ),
             markNoticeSeen: (notice) => void markNoticeSeen(notice),
             markMessageSeen: (kind) => void markMessageSeen(kind),
+            openSteamSkinDrop: (resolved) =>
+              showSteamSkinDrop(
+                resolved,
+                () => loadModal("steam-skin-drop-modal"),
+                () =>
+                  document.querySelector<SteamSkinDropModal>(
+                    "steam-skin-drop-modal",
+                  ),
+                homepageStillThisProfile,
+              ),
+            equipCosmetic: (resolved) =>
+              this.userSettings.setSelectedPatternName(
+                selectedPatternNameFor(resolved),
+              ),
+            markPromotionsPromptSeen: () =>
+              this.userSettings.markPromotionsPromptSeen(),
+            setHidePromotions: (hide) =>
+              this.userSettings.setHideSaleBanners(hide),
             now: () => Date.now(),
           },
         );
@@ -1116,7 +1294,11 @@ class Client {
     });
 
     const initialAuthGeneration = authGeneration;
-    if ((await userAuth()) === false) {
+    const initialAuth = await userAuth();
+    // The player's store experiment groups, in parallel with the profile.
+    // Signed out (or on Steam) this settles at once with no request.
+    void loadExperiments().catch(() => undefined);
+    if (initialAuth === false) {
       // Not logged in: apply the signed-out profile directly.
       applyUserMe(initialAuthGeneration)(false);
     } else {
@@ -1183,21 +1365,36 @@ class Client {
         .catch(() => undefined);
     });
 
+    let lastHandledHref: string | null = null;
+
     const onHashUpdate = () => {
+      if (lastHandledHref === window.location.href) {
+        lastHandledHref = null;
+        return;
+      }
+      lastHandledHref = null;
+
       if (this.replayViewerID !== null) {
         this.leaveReplayViewer();
+        return;
+      }
+      if (this.scenarioEditor !== null) {
+        this.leaveScenarioEditor();
         return;
       }
       // Checked before the join modal is closed below: closing it resets
       // the URL, which would drop the hash before handleUrl reads it.
       const replayViewerID = parseReplayViewerHash(window.location.hash);
-      if (replayViewerID !== null) {
+      const scenarioEditor = parseScenarioEditorHash(window.location.hash);
+      if (replayViewerID !== null || scenarioEditor !== null) {
         // Not over a game that's running, a lobby being waited in, or a join
-        // still on its way to one: the viewer would open on top of it. Drop
-        // the hash, so a reload goes back to the game rather than the viewer.
-        // currentUrl is only set once the game starts.
+        // still on its way to one: the viewer (or editor) would open on top
+        // of it. Drop the hash, so a reload goes back to the game rather than
+        // the viewer. currentUrl is only set once the game starts.
         if (this.gameUnderway()) {
-          console.warn("replay viewer: ignored, a game is running");
+          console.warn(
+            `${replayViewerID !== null ? "replay viewer" : "scenario editor"}: ignored, a game is running`,
+          );
           history.replaceState(
             null,
             "",
@@ -1206,7 +1403,19 @@ class Client {
           );
           return;
         }
-        void this.openReplayViewer(replayViewerID);
+        // Only the Steam app opens the editor's links. Elsewhere drop the
+        // hash, leaving a lobby being waited in alone.
+        if (scenarioEditor !== null && !scenarioEditorAvailable()) {
+          history.replaceState(
+            null,
+            "",
+            window.location.pathname + window.location.search,
+          );
+          return;
+        }
+        if (replayViewerID !== null) void this.openReplayViewer(replayViewerID);
+        else if (scenarioEditor!.draft === null) this.openScenarioEditorModal();
+        else void this.openScenarioEditor(scenarioEditor!.draft);
         return;
       }
       // Router-managed hash changes (#modal=...) are handled by the router
@@ -1215,6 +1424,12 @@ class Client {
         modalRouter.routeFromHash();
         return;
       }
+      if (modalRouter.closeCurrent()) {
+        lastHandledHref = window.location.href;
+        return;
+      }
+
+      if (this.currentUrl !== null && this.lobbyHandle !== null) return;
 
       // Reset the UI to its initial state.
       this.loadedJoinModal()?.close();
@@ -1225,7 +1440,7 @@ class Client {
     const leaveGame = () => {
       void gamePortal.gameplayStop().then(() => {
         // redirect to the home page
-        window.location.href = homeHref();
+        exitGame();
       });
     };
 
@@ -1246,6 +1461,10 @@ class Client {
 
       if (this.replayViewerID !== null) {
         this.leaveReplayViewer();
+        return;
+      }
+      if (this.scenarioEditor !== null) {
+        this.leaveScenarioEditor();
         return;
       }
       if (this.currentUrl !== null && this.lobbyHandle !== null) {
@@ -1346,12 +1565,14 @@ class Client {
       "token-login",
       "steam-link-modal",
       "steam-handoff-modal",
+      "jj-pack-modal",
       "matchmaking-modal",
       "clan-modal",
       "account-settings-modal",
       "change-username-modal",
       "subscription-modal",
       "lang-selector",
+      "scenario-editor-modal",
       "homepage-promos",
     ].forEach((tag) => {
       const modal = document.querySelector(tag) as HTMLElement & {
@@ -1400,27 +1621,35 @@ class Client {
       this.replayViewerID = null;
       return;
     }
-    // The same teardown as starting a game: the featured stream, ads and
-    // menu music stop, and the menu's modals close.
+    this.replaceMenu();
+    setInGameSignal(true);
+    const viewer = new ReplayViewer();
+    viewer.gameID = gameID;
+    viewer.follow = parseReplayViewerFollow(window.location.hash);
+    document.body.appendChild(viewer);
+  }
+
+  /**
+   * The same teardown as starting a game, for a page that replaces the menu
+   * (the replay viewer, the scenario editor): the featured stream, ads and
+   * menu music stop, and the menu's modals close.
+   */
+  private replaceMenu(): void {
     const hash = window.location.hash;
     // Set first, as at game prestart: a menu-audio import that finishes
-    // later must not start the menu theme under the viewer.
+    // later must not start the menu theme under the page.
     this.menuTornDown = true;
     document.dispatchEvent(new CustomEvent("game-starting"));
-    // A lobby modal may be open (a #join hash switched to a replay): close it
+    // A lobby modal may be open (a #join hash switched to the page): close it
     // the way a game start does, without leaving a lobby it never joined.
     this.loadedHostModal()?.disarmLeaveOnClose();
     this.loadedJoinModal()?.disarmLeaveOnClose();
+    this.loadedMatchmakingModal()?.disarmLeaveOnClose();
     this.loadedHostModal()?.closeWithoutLeaving();
     this.loadedJoinModal()?.closeWithoutLeaving();
     this.closeMenu();
-    // close() keeps a lobby's bottom rail for the spawn phase, which the
-    // viewer never reaches.
-    (
-      document.querySelector("homepage-promos") as HomepagePromos | null
-    )?.destroyBottomRail?.();
-    // Closing a modal the router opened clears the hash. Put the viewer's
-    // back, so a reload opens the replay again.
+    // Closing a modal the router opened clears the hash. Put the page's
+    // back, so a reload opens it again.
     if (window.location.hash !== hash) {
       history.replaceState(
         history.state,
@@ -1428,10 +1657,77 @@ class Client {
         window.location.pathname + window.location.search + hash,
       );
     }
+  }
+
+  /**
+   * `#scenario-editor`, the editor's start screen before the modal took it
+   * over (an older link, a bookmark), opens the modal.
+   */
+  private openScenarioEditorModal(): void {
+    history.replaceState(
+      history.state,
+      "",
+      window.location.pathname +
+        window.location.search +
+        "#modal=scenario-editor",
+    );
+    modalRouter.routeFromHash();
+  }
+
+  /**
+   * Replace the menu with the scenario editor on a draft. Leaving it reloads
+   * the page, like leaving the replay viewer.
+   */
+  private async openScenarioEditor(draft: string): Promise<void> {
+    // Both popstate and hashchange can get here; only the first opens it.
+    if (this.scenarioEditor !== null) return;
+    const request = { draftId: draft };
+    this.scenarioEditor = request;
+    let ScenarioEditorClass: typeof ScenarioEditor;
+    try {
+      ({ ScenarioEditor: ScenarioEditorClass } =
+        await import("./scenario/ScenarioEditor"));
+    } catch (err) {
+      console.error("scenario editor failed to load:", err);
+      if (this.scenarioEditor !== request) return;
+      this.scenarioEditor = null;
+      // Back to the modal, so opening the draft again retries the load.
+      if (parseScenarioEditorHash(window.location.hash) !== null) {
+        this.openScenarioEditorModal();
+      }
+      void showInGameAlert(translateText("scenario_editor.load_failed"));
+      return;
+    }
+    // A join may have started while the chunk loaded, and dropped this
+    // request even if it has since failed.
+    if (this.scenarioEditor !== request || this.gameUnderway()) {
+      console.warn("scenario editor: ignored, a game started");
+      if (this.scenarioEditor === request) this.scenarioEditor = null;
+      return;
+    }
+    this.replaceMenu();
     setInGameSignal(true);
-    const viewer = new ReplayViewer();
-    viewer.gameID = gameID;
-    document.body.appendChild(viewer);
+    const editor = new ScenarioEditorClass();
+    editor.draftId = draft;
+    this.scenarioEditor = editor;
+    document.body.appendChild(editor);
+  }
+
+  /**
+   * The URL changed under the editor. As for the replay viewer: another
+   * draft, or a modal (Back to the editor's), reloads the page, anything
+   * else goes home.
+   */
+  private leaveScenarioEditor(): void {
+    const route = parseScenarioEditorHash(window.location.hash);
+    // The second of the two events that opened it, or the hash the editor
+    // set for the draft it opened.
+    if (route !== null && route.draft === this.scenarioEditor?.draftId) return;
+    if (route !== null || modalRouter.isHashRouted()) {
+      window.location.reload();
+    } else {
+      window.location.href = homeHref();
+    }
   }
 
   /**
@@ -1498,6 +1794,18 @@ class Client {
     const replayViewerID = parseReplayViewerHash(hash);
     if (replayViewerID !== null) {
       await this.openReplayViewer(replayViewerID);
+      return;
+    }
+    // So does the scenario editor, in the Steam app only; elsewhere its
+    // link is dropped.
+    const scenarioEditor = parseScenarioEditorHash(hash);
+    if (scenarioEditor !== null) {
+      if (!scenarioEditorAvailable()) {
+        strip();
+        return;
+      }
+      if (scenarioEditor.draft === null) this.openScenarioEditorModal();
+      else await this.openScenarioEditor(scenarioEditor.draft);
       return;
     }
 
@@ -1787,21 +2095,24 @@ class Client {
     // "joined, waiting", and HostLobbyModal after the server lobby exists.
     // Refusing without closing those would leave the UI claiming a lobby the
     // client never entered, with the game starting without them.
+    // Disarm matchmaking before closing any sibling inline modal: BaseModal.close()
+    // calls showPage("page-play") even when already closed, which force-closes an
+    // open matchmaking modal and would emit leave-lobby for a refused join.
+    const closeMatchmaking =
+      lobby.source === "matchmaking" && this.loadedMatchmakingModal()?.isOpen();
+    if (closeMatchmaking) {
+      this.loadedMatchmakingModal()?.disarmLeaveOnClose();
+    }
     this.loadedJoinModal()?.close();
     this.loadedHostModal()?.close();
     // Matchmaking dispatches its own join once the server matches it, so a
     // refusal here leaves its modal sitting on "waiting for a game" over a
-    // match that will never be entered. close() is the same teardown its Back
-    // button uses -- it shuts the queue socket and clears the watchdog -- so
-    // the player leaves the queue rather than holding a slot from a screen
-    // that is lying to them. Scoped to the source that owns that modal: a
-    // deep link refused while someone is legitimately queued must not cancel
-    // their queue.
-    if (
-      lobby.source === "matchmaking" &&
-      this.loadedMatchmakingModal()?.isOpen()
-    ) {
-      this.matchmakingModal.close();
+    // match that will never be entered. closeWithoutLeaving() shuts the queue
+    // socket and clears the watchdog without emitting leave-lobby. Scoped to
+    // the source that owns that modal: a deep link refused while someone is
+    // legitimately queued must not cancel their queue.
+    if (closeMatchmaking && this.loadedMatchmakingModal()?.isOpen()) {
+      this.matchmakingModal.closeWithoutLeaving();
     }
     // false: the web never refuses here any more, so the only feedback left
     // is the desktop status bar's wiggle -- the bar is already showing the
@@ -1810,10 +2121,43 @@ class Client {
     return true;
   }
 
+  private cleanupFailedJoin(event: CustomEvent<JoinLobbyEvent>): void {
+    const ownsFlag = this.mostRecentJoinEvent === event.timeStamp;
+    if (!ownsFlag) return;
+
+    this.activeJoinAbortController?.abort();
+    this.activeJoinAbortController = null;
+    const closeMatchmaking =
+      event.detail.source === "matchmaking" &&
+      this.loadedMatchmakingModal()?.isOpen();
+    // Disarm all involved lobby modals before closing any of them so inline
+    // showPage("page-play") side effects cannot emit an extra leave-lobby.
+    this.loadedHostModal()?.disarmLeaveOnClose();
+    this.loadedJoinModal()?.disarmLeaveOnClose();
+    if (closeMatchmaking) {
+      this.loadedMatchmakingModal()?.disarmLeaveOnClose();
+    }
+    this.joinLobbyModal.closeWithoutLeaving();
+    this.loadedHostModal()?.closeWithoutLeaving();
+    if (closeMatchmaking && this.loadedMatchmakingModal()?.isOpen()) {
+      this.matchmakingModal.closeWithoutLeaving();
+    }
+    const startingModal = document.querySelector("game-starting-modal");
+    if (startingModal instanceof GameStartingModal) {
+      startingModal.hide();
+    }
+    // handleLeaveLobby only resets the URL once a lobby handle exists.
+    history.replaceState(null, "", "/");
+    document.dispatchEvent(new CustomEvent("leave-lobby"));
+  }
+
   private async handleJoinLobby(event: CustomEvent<JoinLobbyEvent>) {
     const lobby = event.detail;
     if (this.usernameInput && !this.usernameInput.canPlay()) {
       event.preventDefault();
+      if (!this.joinInFlight && this.lobbyHandle === null) {
+        this.gameModeSelector?.releaseRefusedJoin(lobby?.gameID);
+      }
       // The singleplayer modal shows the starting overlay before dispatching
       // join-lobby; a refused join must release it or it stays over the menu.
       const startingModal = document.querySelector("game-starting-modal");
@@ -1824,16 +2168,28 @@ class Client {
     }
     if (this.blockedJoin(lobby)) {
       event.preventDefault();
+      if (!this.joinInFlight && this.lobbyHandle === null) {
+        this.gameModeSelector?.releaseRefusedJoin(lobby?.gameID);
+      }
       return;
     }
     // Only once the join is actually going ahead: a refused dispatch that
     // bumped this would supersede a legitimate join still awaiting userAuth
     // and cosmetics, stopping it as stale and leaving the player nowhere.
     this.mostRecentJoinEvent = event.timeStamp;
+    const joinAbort = new AbortController();
+    this.activeJoinAbortController?.abort();
+    this.activeJoinAbortController = joinAbort;
     // Cleared on both ways out of the pre-handle window (superseded, or the
     // handle being assigned) and by handleLeaveLobby, which runs its reset
     // above its own lobbyHandle guard precisely because this window exists.
     this.joinInFlight = true;
+    // Lazy, so the tag is a plain element until its chunk has loaded.
+    if (customElements.get("steam-skin-drop-modal")) {
+      document
+        .querySelector<SteamSkinDropModal>("steam-skin-drop-modal")
+        ?.abandon();
+    }
 
     console.log(`joining lobby ${lobby.gameID}`);
     // Entering a lobby. Singleplayer, public lobbies and replays know their
@@ -1884,6 +2240,22 @@ class Client {
         );
       }
     }
+    if (this.scenarioEditor !== null) {
+      console.log("joining lobby, tearing down scenario editor");
+      // Only the loaded editor has replaced the menu.
+      if (this.scenarioEditor instanceof HTMLElement) {
+        this.menuGoneForJoin = true;
+      }
+      this.scenarioEditor = null;
+      document.querySelector("scenario-editor")?.remove();
+      if (parseScenarioEditorHash(window.location.hash) !== null) {
+        history.replaceState(
+          null,
+          "",
+          window.location.pathname + window.location.search,
+        );
+      }
+    }
 
     if (this.lobbyHandle !== null) {
       console.log("joining lobby, stopping existing game");
@@ -1896,6 +2268,7 @@ class Client {
       await loadModal("join-lobby-modal").catch((err) =>
         console.error("join-lobby-modal failed to load:", err),
       );
+      if (joinAbort.signal.aborted) return;
       this.loadedJoinModal()?.open({
         lobbyId: lobby.gameID,
         lobbyInfo: lobby.publicLobbyInfo,
@@ -1919,25 +2292,31 @@ class Client {
       void userAuth();
     }
     const auth = await userAuth(!isSingleplayer);
+    if (joinAbort.signal.aborted) return;
     const playerRole = auth !== false ? (auth.claims.role ?? null) : null;
     // Ensure the one-shot Steam name-seed has settled before reading
     // getUsername(), mirroring how getClanCheck() runs in parallel with the
     // handshake. whenSeeded() always resolves (falling back to the generated
     // anon name on failure/timeout), so this can only delay, never block.
     await this.usernameInput?.whenSeeded();
+    if (joinAbort.signal.aborted) return;
     // One resolution for the whole join: the name and the verified badge have
     // to describe the same decision, so they are read together rather than
-    // asked for separately.
-    const resolvedName =
-      this.usernameInput?.resolvedName() ?? fallbackPlayerName();
+    // asked for separately. Prebuilt starts (replays, singleplayer, scenarios,
+    // replay-continue) already carry their resolved player/cosmetics in
+    // gameStartInfo or gameRecord, so do not reroll or re-resolve here.
+    const hasPrebuiltStart =
+      lobby.gameRecord !== undefined || lobby.gameStartInfo !== undefined;
     let joinLobby: typeof import("./ClientGameRunner").joinLobby;
     try {
       ({ joinLobby } = await loadGameClient());
+      if (joinAbort.signal.aborted) return;
     } catch (err) {
       // The game's chunk didn't load (a network error, or a deploy that
       // replaced it). A full page load also picks up a new deploy, unless the
       // player has since left or started another join.
       console.error("game client failed to load:", err);
+      if (joinAbort.signal.aborted) return;
       if (this.mostRecentJoinEvent !== event.timeStamp) return;
       // The URL names the singleplayer game now, which no server has.
       if (isSingleplayer) history.replaceState(null, "", "/");
@@ -1945,62 +2324,191 @@ class Client {
         reloadForUpdate();
         return;
       }
-      this.loadedJoinModal()?.close();
-      this.loadedHostModal()?.close();
-      if (
-        lobby.source === "matchmaking" &&
-        this.loadedMatchmakingModal()?.isOpen()
-      ) {
-        this.matchmakingModal.close();
-      }
-      const startingModal = document.querySelector("game-starting-modal");
-      if (startingModal instanceof GameStartingModal) {
-        startingModal.hide();
-      }
-      // handleLeaveLobby only resets the URL once a lobby handle exists.
-      history.replaceState(null, "", "/");
-      void this.handleLeaveLobby();
-      void showInGameAlert(translateText("error_modal.game_client_failed"));
-      return;
-    }
-    const newLobbyHandle = joinLobby(this.eventBus, {
-      gameID: lobby.gameID,
-      cosmetics: await getPlayerCosmeticsRefs({
-        verified: resolvedName.verified,
-      }),
-      turnstileToken: await this.getTurnstileToken(lobby),
-      playerName: resolvedName.name,
-      playerClanTag: this.usernameInput?.getClanTag() ?? null,
-      clanTagCheck: this.usernameInput?.getClanCheck(),
-      playerRole,
-      gameStartInfo:
-        lobby.gameStartInfo ??
-        // Replays simulate from the archived record; re-apply the server's
-        // wire blanking or team games desync (see toWireGameStartInfo).
-        (lobby.gameRecord
-          ? toWireGameStartInfo(lobby.gameRecord.info)
-          : undefined),
-      gameRecord: lobby.gameRecord,
-      snapshot: lobby.snapshot,
-      spectator: lobby.spectator,
-      creatorToken: lobby.creatorToken,
-    });
-
-    if (this.mostRecentJoinEvent !== event.timeStamp) {
-      newLobbyHandle.stop(true);
-      console.warn("Join requested, but was superseded");
-      // Deliberately NOT clearing joinInFlight. Being here means a newer join
-      // has already set it, after this one did, so the flag is that join's and
-      // clearing it would re-open the boot interrupts over a lobby the player
-      // has committed to. The newer join clears it on its own exits, and if it
-      // has already finished, lobbyHandle is the guard. Same ownership rule as
-      // joinOwnsInFlightFlag, which is false by construction on this branch.
+      // Go home only once the player has read the alert. Taking the flag
+      // also stops beforeunload clearing the editor's in-game signal, so
+      // clear it here.
+      const menuGone = this.menuGoneForJoin;
+      if (menuGone) setInGameSignal(false);
+      this.menuGoneForJoin = false;
+      this.cleanupFailedJoin(event);
+      void showInGameAlert(
+        translateText("error_modal.game_client_failed"),
+      ).then(() => {
+        // Unless the player has joined another game, or opened the editor or
+        // a replay, while the alert was up.
+        if (
+          menuGone &&
+          !this.gameUnderway() &&
+          this.scenarioEditor === null &&
+          this.replayViewerID === null
+        ) {
+          exitGame();
+        }
+      });
       return;
     }
 
-    this.lobbyHandle = newLobbyHandle;
-    // From here lobbyHandle is the guard.
-    this.joinInFlight = false;
+    try {
+      // Dismissing a managed challenge is a cancelled join: close the lobby
+      // modals without a second leave and without an error dialog.
+      const cancelJoin = () => this.cleanupFailedJoin(event);
+      const turnstileToken = await this.getTurnstileToken(
+        lobby,
+        auth,
+        joinAbort.signal,
+        cancelJoin,
+      );
+      if (joinAbort.signal.aborted) return;
+
+      const userSettings = new UserSettings();
+      const aliasStorageKey = `openfront:anonAlias:${lobby.gameID}`;
+      const resolveJoinName = (isAnonymized: boolean) => {
+        if (hasPrebuiltStart) {
+          return this.usernameInput?.resolvedName() ?? fallbackPlayerName();
+        }
+        if (isAnonymized) {
+          try {
+            const cached = sessionStorage.getItem(aliasStorageKey);
+            if (cached !== null) {
+              return { name: cached, verified: false };
+            }
+          } catch {
+            // Ignore private-mode / storage access errors.
+          }
+        }
+        const next =
+          this.usernameInput?.rerollIfAnonymized() ?? fallbackPlayerName();
+        if (isAnonymized) {
+          try {
+            sessionStorage.setItem(aliasStorageKey, next.name);
+          } catch {
+            // Ignore storage quota / private-mode errors.
+          }
+        }
+        return next;
+      };
+      let anonymized = !hasPrebuiltStart && userSettings.anonymizeToggle();
+      let resolvedName = resolveJoinName(anonymized);
+      let cosmetics = hasPrebuiltStart
+        ? {}
+        : await getPlayerCosmeticsRefs({
+            verified: resolvedName.verified,
+            anonymized,
+          });
+      if (joinAbort.signal.aborted) return;
+
+      if (!hasPrebuiltStart && userSettings.anonymizeToggle() !== anonymized) {
+        anonymized = userSettings.anonymizeToggle();
+        resolvedName = resolveJoinName(anonymized);
+        cosmetics = await getPlayerCosmeticsRefs({
+          verified: resolvedName.verified,
+          anonymized,
+        });
+        if (joinAbort.signal.aborted) return;
+      }
+
+      const anonymize = anonymized
+        ? encodeClientAnonymize({
+            hideClanTagInTeams: userSettings.anonymizeHideClanTagInTeams(),
+            hideCard: userSettings.anonymizeCosmeticsMode() !== "unchanged",
+          })
+        : undefined;
+
+      if (this.mostRecentJoinEvent !== event.timeStamp) return;
+
+      const passPersistentId =
+        auth !== false &&
+        clientAuth(auth.claims) === "account" &&
+        ClientEnv.env() !== GameEnv.Dev &&
+        !isSteamShell() &&
+        joinIsGateable(lobby) &&
+        !wasAdmitted(lobby.gameID)
+          ? auth.claims.sub
+          : null;
+      const attemptPassTimestamp =
+        passPersistentId !== null
+          ? (readTurnstilePassTimestamp(passPersistentId) ?? Date.now())
+          : undefined;
+
+      const newLobbyHandle = joinLobby(this.eventBus, {
+        gameID: lobby.gameID,
+        cosmetics,
+        anonymize,
+        turnstileToken,
+        ...(passPersistentId !== null
+          ? {
+              onTurnstileTokenAdmitted: () =>
+                recordTurnstilePass(passPersistentId),
+              refreshTurnstileToken: (signal?: AbortSignal) => {
+                clearTurnstilePass(passPersistentId, attemptPassTimestamp);
+                return resolveTurnstileToken({
+                  prefetch: null,
+                  requestFresh: freshTurnstileRequester(cancelJoin),
+                  signal,
+                  forceFresh: true,
+                });
+              },
+            }
+          : {}),
+        playerName: resolvedName.name,
+        playerClanTag: this.usernameInput?.getClanTag() ?? null,
+        clanTagCheck: this.usernameInput?.getClanCheck(),
+        playerRole,
+        gameStartInfo:
+          lobby.gameStartInfo ??
+          // Replays simulate from the archived record; re-apply the server's
+          // wire blanking or team games desync (see toWireGameStartInfo).
+          (lobby.gameRecord
+            ? toWireGameStartInfo(lobby.gameRecord.info)
+            : undefined),
+        gameRecord: lobby.gameRecord,
+        snapshot: lobby.snapshot,
+        spectator: lobby.spectator,
+        creatorToken: lobby.creatorToken,
+      });
+
+      if (this.mostRecentJoinEvent !== event.timeStamp) {
+        newLobbyHandle.stop(true);
+        console.warn("Join requested, but was superseded");
+        // Deliberately NOT clearing joinInFlight. Being here means a newer join
+        // has already set it, after this one did, so the flag is that join's and
+        // clearing it would re-open the boot interrupts over a lobby the player
+        // has committed to. The newer join clears it on its own exits, and if it
+        // has already finished, lobbyHandle is the guard. Same ownership rule as
+        // joinOwnsInFlightFlag, which is false by construction on this branch.
+        return;
+      }
+
+      this.lobbyHandle = newLobbyHandle;
+      // From here lobbyHandle is the guard.
+      this.joinInFlight = false;
+      this.menuGoneForJoin = false;
+      this.activeJoinAbortController = null;
+    } catch (error) {
+      if (joinAbort.signal.aborted) return;
+      console.warn("Join failed before handle was assigned:", error);
+      const menuGone = this.menuGoneForJoin;
+      if (menuGone) setInGameSignal(false);
+      this.menuGoneForJoin = false;
+      this.cleanupFailedJoin(event);
+      if (!(error instanceof TurnstileError)) {
+        void showInGameAlert(
+          translateText("error_modal.game_client_failed"),
+        ).then(() => {
+          if (
+            menuGone &&
+            !this.gameUnderway() &&
+            this.scenarioEditor === null &&
+            this.replayViewerID === null
+          ) {
+            exitGame();
+          }
+        });
+      } else if (menuGone) {
+        exitGame();
+      }
+      return;
+    }
 
     void this.lobbyHandle.prestart.then(() => {
       // The game is actually starting now (lobby wait is over). Let listeners that stay up
@@ -2030,6 +2538,7 @@ class Client {
       // game-start (host or joiner, depending on close order).
       this.loadedHostModal()?.disarmLeaveOnClose();
       this.loadedJoinModal()?.disarmLeaveOnClose();
+      this.loadedMatchmakingModal()?.disarmLeaveOnClose();
       this.loadedHostModal()?.closeWithoutLeaving();
       this.loadedJoinModal()?.closeWithoutLeaving();
       this.closeMenu();
@@ -2211,6 +2720,10 @@ class Client {
   }
 
   private async handleLeaveLobby(event?: CustomEvent) {
+    const wasJoining = this.joinInFlight;
+    this.activeJoinAbortController?.abort();
+    this.activeJoinAbortController = null;
+    this.gameModeSelector?.resetJoinState();
     // Above the lobbyHandle guard on purpose. Presence goes to "lobby" when
     // the join starts, but lobbyHandle is only assigned once the handshake
     // finishes; a modal closed during that window dispatches leave-lobby and
@@ -2231,12 +2744,36 @@ class Client {
     this.mostRecentJoinEvent = performance.now();
 
     if (this.lobbyHandle === null) {
+      if (wasJoining) {
+        const canceledLobby = event?.detail?.lobby;
+        const pathname = window.location.pathname;
+        const matchesCanceledLobby =
+          typeof canceledLobby === "string"
+            ? pathname === ClientEnv.gamePath(canceledLobby) ||
+              pathname === "/streamer-mode"
+            : pathname.startsWith("/join/") || pathname === "/streamer-mode";
+        if (matchesCanceledLobby) {
+          try {
+            history.replaceState(null, "", "/");
+          } catch (e) {
+            console.warn("Failed to restore URL on leave:", e);
+          }
+        }
+      }
+      // The join closed the scenario editor, which had replaced the menu, and
+      // ended before reaching a lobby: nothing is left on the page, so leave as
+      // a game does (back to the editor, for its test play).
+      if (this.menuGoneForJoin) exitGame();
       return;
     }
     console.log("leaving lobby, cancelling game");
     this.lobbyHandle.stop(true);
     this.lobbyHandle = null;
     this.currentUrl = null;
+    const startingModal = document.querySelector("game-starting-modal");
+    if (startingModal instanceof GameStartingModal) {
+      startingModal.hide();
+    }
 
     try {
       history.replaceState(null, "", "/");
@@ -2349,7 +2886,11 @@ class Client {
 
   private async getTurnstileToken(
     lobby: JoinLobbyEvent,
+    auth: UserAuth,
+    signal?: AbortSignal,
+    onCancel?: () => void,
   ): Promise<string | null> {
+    if (signal?.aborted) return null;
     if (
       ClientEnv.env() === GameEnv.Dev ||
       isSteamShell() ||
@@ -2363,6 +2904,14 @@ class Client {
       return null;
     }
 
+    if (
+      auth !== false &&
+      clientAuth(auth.claims) === "account" &&
+      hasValidTurnstilePass(auth.claims.sub)
+    ) {
+      return null;
+    }
+
     const prefetch = this.turnstileTokenPromise;
     // Clear promise so a new token is fetched next time. Unconditional: a
     // prefetch that rejected must not be waited on twice either.
@@ -2370,12 +2919,13 @@ class Client {
 
     return resolveTurnstileToken({
       prefetch,
-      requestFresh: getTurnstileToken,
+      requestFresh: freshTurnstileRequester(onCancel),
+      signal: signal ?? this.activeJoinAbortController?.signal,
       // Always request a new token on a portal.
-      forceFresh: gamePortal.isOnGamePortal(),
+      forceFresh: this.gamePortal.isOnGamePortal(),
       onError: (code) =>
         void showInGameAlert(
-          translateText("error_modal.turnstile_error", { code }),
+          translateText("error_modal.turnstile_error", { code: code ?? "" }),
         ),
     });
   }
@@ -2386,6 +2936,7 @@ const bootstrap = () => {
   // First, so the error hooks are in place for everything below. No-op
   // without a collector URL (see Telemetry.ts); never awaited.
   void initTelemetry();
+  void reportStalePages();
 
   // Prevent Safari's page-level pinch-zoom, which ignores `user-scalable=no`
   // on iOS and can softlock the HUD. See issue #2330.
@@ -2410,6 +2961,13 @@ const bootstrap = () => {
   if (gamePortal.isOnGamePortal()) {
     document.documentElement.classList.add("game-portal");
   }
+  // Poki shows its pill (a back button) over the game on touch devices.
+  if (
+    gamePortal.name() === "poki" &&
+    window.matchMedia("(pointer: coarse)").matches
+  ) {
+    document.documentElement.classList.add("poki-pill");
+  }
 
   // Populate the portal account buttons once the nav/top-bar have rendered
   // (onUserMe also refreshes them after auth and on mid-session sign-in).
@@ -2422,12 +2980,40 @@ if (document.readyState === "loading") {
   bootstrap();
 }
 
-async function getTurnstileToken(): Promise<TurnstileToken> {
+// Join-time requests may show a managed challenge. onCancel runs synchronously
+// when the player dismisses it, before the rejection reaches any awaiter.
+function freshTurnstileRequester(
+  onCancel?: () => void,
+): (signal?: AbortSignal) => Promise<TurnstileToken> {
+  return (signal) =>
+    getTurnstileToken(signal, {
+      onCancel,
+      cancelLabel: translateText("common.cancel"),
+      dialogLabel: translateText("error_modal.turnstile_challenge_label"),
+    });
+}
+
+async function getTurnstileToken(
+  signal?: AbortSignal,
+  managed: {
+    abortOnInteractive?: boolean;
+    onCancel?: () => void;
+    cancelLabel?: string;
+    dialogLabel?: string;
+  } = {},
+): Promise<TurnstileToken> {
   // Wait for Turnstile script to load (handles slow connections)
   let attempts = 0;
   while (window.turnstile === undefined && attempts < 100) {
+    if (signal?.aborted) {
+      throw new DOMException("The operation was aborted", "AbortError");
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
     attempts++;
+  }
+
+  if (signal?.aborted) {
+    throw new DOMException("The operation was aborted", "AbortError");
   }
 
   const turnstile = window.turnstile;
@@ -2443,5 +3029,7 @@ async function getTurnstileToken(): Promise<TurnstileToken> {
   return requestTurnstileToken(turnstile, {
     sitekey: ClientEnv.turnstileSiteKey(),
     container: document.getElementById("turnstile-container") ?? document.body,
+    signal,
+    ...managed,
   });
 }

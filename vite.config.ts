@@ -29,23 +29,31 @@ const __dirname = path.dirname(__filename);
 
 const clientForksTests = [
   "tests/client/ApexNavigation.test.ts",
+  "tests/client/AppleSignIn.test.ts",
   "tests/client/Auth.desktopLogin.test.ts",
   "tests/client/Auth.steamOpenId.test.ts",
   "tests/client/ClientEnvStatic.test.ts",
   "tests/client/ClientGameRunnerMessages.test.ts",
+  "tests/client/ColourSetOfferHook.test.ts",
   "tests/client/CosmeticPackPurchase.test.ts",
   "tests/client/CosmeticPurchaseDebt.test.ts",
+  "tests/client/CosmeticPurchaseInPlace.test.ts",
   "tests/client/CreatorCodePanel.test.ts",
   "tests/client/HashedEmail.test.ts",
   "tests/client/InlineCheckout.test.ts",
   "tests/client/MainInitialize.test.ts",
   "tests/client/Matchmaking.test.ts",
   "tests/client/Platform.test.ts",
+  // Mocks Utils (translateText) for <purchase-button>, which other client
+  // files load too: in a vmThreads worker it could get a PurchaseButton
+  // another file evaluated with the real translateText.
+  "tests/client/PurchaseButtonEndScreen.test.ts",
   "tests/client/ServerList.test.ts",
   "tests/client/ShareLinks.test.ts",
   "tests/client/TransportConnectionRefused.test.ts",
   "tests/client/TransportPoolRedirect.test.ts",
   "tests/client/TransportReconnect.test.ts",
+  "tests/client/TransportTurnstileFallback.test.ts",
   "tests/client/UsernameBareClaim.test.ts",
   "tests/client/UsernameClaimPrefill.test.ts",
   "tests/client/graphics/layers/WinModal.test.ts",
@@ -461,12 +469,15 @@ export default defineConfig(({ mode }) => {
     // references relative makes the helper resolve them against
     // import.meta.url, i.e. wherever the importing chunk itself was loaded
     // from -- the CDN in production, same-origin in dev -- without baking
-    // CDN_BASE into the bundle (the Docker build does not have it). HTML keeps
+    // CDN_BASE into the bundle (the Docker build does not have it). CSS url()s
+    // need the same: the stylesheet loads from the CDN under game_assets/, so
+    // a root-absolute /assets/x.png resolves to a 404 on the CDN's root (the
+    // Christmas theme's logo mask and images were missing). HTML keeps
     // Vite's /assets/ refs so rewriteAssetsForCdn can turn them into the
     // request-time EJS placeholder.
     experimental: {
       renderBuiltUrl(_filename, { hostType }) {
-        if (hostType === "js") return { relative: true };
+        if (hostType === "js" || hostType === "css") return { relative: true };
         return undefined;
       },
     },

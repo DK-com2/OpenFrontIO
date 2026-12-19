@@ -1,7 +1,9 @@
 import { html, LitElement, nothing, TemplateResult } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { gamePortal } from "../GamePortal";
+import { type Cleanup, on } from "../Lifecycle";
 import { Platform } from "../Platform";
+import { prefersReducedMotion } from "../utilities/ReducedMotion";
 import { copyToClipboard, showToast, translateText } from "../Utils";
 
 // Ways to pass a profile on: copy the link, post it to X, or copy a ready
@@ -50,8 +52,8 @@ const BUTTON_SOLID = `${BUTTON_BASE} border-white/20 bg-zinc-900/85 shadow-lg ba
 // trackpad), never on touch, and not at all under reduced motion.
 //
 // The ring is an element of its own, never a pseudo-element on the button:
-// the menu's trigger takes its classes from the host, and WinModal's
-// .win-action::after is already its hover light streak.
+// the menu's trigger takes its classes from the host, which may use the
+// button's pseudo-elements itself.
 const RING_HOLD_MS = 80;
 const RING_FADE_MS = 320;
 const RING_MS = RING_HOLD_MS + RING_FADE_MS;
@@ -78,7 +80,7 @@ function shareRingEnabled(): boolean {
     return false;
   return (
     window.matchMedia("(hover: hover) and (pointer: fine)").matches &&
-    !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    !prefersReducedMotion()
   );
 }
 
@@ -191,6 +193,7 @@ export class ProfileShare extends LitElement {
   // a live region.
   @state() private announcement = "";
   @state() private menuOpen = false;
+  private stopOutside: Cleanup | null = null;
   // The animation each ring last played, to leave it alone while it plays.
   private rings = new WeakMap<Element, Animation>();
 
@@ -269,9 +272,9 @@ export class ProfileShare extends LitElement {
   // Ring
   // ---------------------------------------------------------------------------
 
-  // In the row the ring is inside its button. The menu's trigger clips its
-  // own content (.win-action is overflow: hidden), so there the ring is
-  // beside it, in the wrapper, which is exactly the trigger's size.
+  // In the row the ring is inside its button. The menu's trigger takes its
+  // classes from the host and may clip its own content, so there the ring
+  // is beside it, in the wrapper, which is exactly the trigger's size.
   private ringOf(button: HTMLElement): HTMLElement | null {
     return (
       button.querySelector<HTMLElement>("[data-share-ring]") ??
@@ -350,9 +353,11 @@ export class ProfileShare extends LitElement {
     else this.openMenu();
   }
 
-  private listenOutside(on: boolean): void {
-    if (on) document.addEventListener("pointerdown", this.onOutside, true);
-    else document.removeEventListener("pointerdown", this.onOutside, true);
+  private listenOutside(listen: boolean): void {
+    this.stopOutside?.();
+    this.stopOutside = listen
+      ? on(document, "pointerdown", this.onOutside, true)
+      : null;
   }
 
   // A press anywhere else closes the menu.

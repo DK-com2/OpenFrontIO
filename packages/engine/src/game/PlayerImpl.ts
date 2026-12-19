@@ -34,6 +34,14 @@ import {
 import { ReadonlyTileSet } from "@openfront/engine-api/game/ReadViews";
 import { ClientID } from "@openfront/engine-api/Schemas";
 import { andFN, manhattanDistFN } from "@openfront/engine-lib/game/GameMapImpl";
+import {
+  LaunchCandidate,
+  pickLaunchSilo,
+} from "@openfront/engine-lib/game/SiloLaunch";
+import {
+  isSpawnImmune,
+  spawnImmunityBlocksAttack,
+} from "@openfront/engine-lib/game/SpawnImmunity";
 import { TileSet } from "@openfront/engine-lib/game/TileSet";
 import { PseudoRandom } from "@openfront/engine-lib/PseudoRandom";
 import {
@@ -199,6 +207,7 @@ export class PlayerImpl implements Player {
   private _spawnTile: TileRef | undefined;
   private _isDisconnected = false;
   private _disconnectSnapshot: DisconnectSnapshot | null = null;
+  private _playable = false;
 
   /**
    * Last PlayerUpdate emitted for this player on the worker→main channel.
@@ -416,6 +425,7 @@ export class PlayerImpl implements Player {
       betrayals: this._betrayalCount,
       lastDeleteUnitTick: this.lastDeleteUnitTick,
       isLobbyCreator: this.isLobbyCreator(),
+      playable: this._playable,
     };
   }
 
@@ -572,9 +582,15 @@ export class PlayerImpl implements Player {
 
   sharesBorderWith(other: Player | TerraNullius): boolean {
     const map = this.mg.map();
-    const otherID = other.smallID();
+    let borderTiles: ReadonlyTileSet = this._borderTiles;
+    let otherID = other.smallID();
+    // A shared border is in both players' border tiles: walk the shorter one
+    if (other.isPlayer() && other.borderTiles().size < borderTiles.size) {
+      borderTiles = other.borderTiles();
+      otherID = this.smallID();
+    }
     const nbuf = NEIGHBOR_SCRATCH;
-    for (const border of this._borderTiles) {
+    for (const border of borderTiles) {
       const n = map.neighbors4(border, nbuf);
       for (let i = 0; i < n; i++) {
         if (map.ownerID(nbuf[i]) === otherID) {
@@ -735,6 +751,14 @@ export class PlayerImpl implements Player {
 
   isLobbyCreator(): boolean {
     return this.playerInfo.isLobbyCreator;
+  }
+
+  playable(): boolean {
+    return this._playable;
+  }
+
+  setPlayable(playable: boolean): void {
+    this._playable = playable;
   }
 
   isAlive(): boolean {
@@ -1290,6 +1314,10 @@ export class PlayerImpl implements Player {
     return this._team;
   }
 
+  setTeam(team: Team | null): void {
+    this._team = team;
+  }
+
   isOnSameTeam(other: Player): boolean {
     if (other === this) {
       return false;
@@ -1343,6 +1371,10 @@ export class PlayerImpl implements Player {
 
   goldEarned(): Gold {
     return this._goldEarned;
+  }
+
+  setGold(gold: Gold): void {
+    this._gold = gold;
   }
 
   addGold(toAdd: Gold, tile?: TileRef): void {
@@ -1403,6 +1435,7 @@ export class PlayerImpl implements Player {
     type: T,
     spawnTile: TileRef,
     params: UnitParams<T>,
+    free = false,
   ): Unit {
     if (this.mg.config().isUnitDisabled(type)) {
       throw new Error(
@@ -1410,7 +1443,7 @@ export class PlayerImpl implements Player {
       );
     }
 
-    const cost = this.mg.unitInfo(type).cost(this.mg, this);
+    const cost = free ? 0n : this.mg.unitInfo(type).cost(this.mg, this);
     const b = new UnitImpl(
       type,
       this.mg,
@@ -1588,8 +1621,9 @@ export class PlayerImpl implements Player {
     unitType: UnitType,
     targetTile: TileRef,
     validTiles: TileRef[] | null = null,
+    free = false,
   ): TileRef | false {
-    if (!this.canBuildUnitType(unitType)) {
+    if (!this.canBuildUnitType(unitType, free ? 0n : null)) {
       return false;
     }
 
@@ -1676,16 +1710,32 @@ export class PlayerImpl implements Player {
       }
     }
 
-    // only get missilesilos that are not on cooldown and not under construction
-    const readySilos = this.units(UnitType.MissileSilo).filter(
-      (silo) =>
-        silo.isActive() && !silo.isInCooldown() && !silo.isUnderConstruction(),
+    // Silos with a loaded tube, not under construction. Atom and hydrogen
+    // bombs queue behind a silo's earlier launches (NukeExecution); a MIRV
+    // leaves at once, so only its distance counts.
+    const waitsForSilo = nukeType !== UnitType.MIRV;
+    const candidates: (LaunchCandidate & { silo: Unit })[] = [];
+    for (const silo of this.units(UnitType.MissileSilo)) {
+      if (
+        silo.isActive() &&
+        !silo.isInCooldown() &&
+        !silo.isUnderConstruction()
+      ) {
+        candidates.push({
+          silo,
+          tile: silo.tile(),
+          lastDeparture: waitsForSilo ? silo.lastDeparture() : 0,
+        });
+      }
+    }
+    const picked = pickLaunchSilo(
+      mg,
+      candidates,
+      tile,
+      mg.ticks(),
+      config.nukeSpeed(nukeType),
     );
-    readySilos.sort(
-      (a, b) =>
-        mg.manhattanDist(a.tile(), tile) - mg.manhattanDist(b.tile(), tile),
-    );
-    return readySilos[0]?.tile() ?? false;
+    return picked?.silo.tile() ?? false;
   }
 
   portSpawn(tile: TileRef, validTiles: TileRef[] | null): TileRef | false {
@@ -1905,24 +1955,17 @@ export class PlayerImpl implements Player {
   }
 
   public isImmune(): boolean {
-    if (this.type() === PlayerType.Human) {
-      return this.mg.isSpawnImmunityActive();
-    }
-    if (this.type() === PlayerType.Nation) {
-      return this.mg.isNationSpawnImmunityActive();
-    }
-    return false;
+    return isSpawnImmune(this, this.mg);
   }
 
   public canAttackPlayer(
     player: Player,
     treatAFKFriendly: boolean = false,
   ): boolean {
-    if (this.type() !== PlayerType.Human) {
-      // Only human attackers respect PVP immunity
-      return !this.isFriendly(player, treatAFKFriendly);
-    }
-    return !player.isImmune() && !this.isFriendly(player, treatAFKFriendly);
+    return (
+      !spawnImmunityBlocksAttack(this, player, this.mg) &&
+      !this.isFriendly(player, treatAFKFriendly)
+    );
   }
 
   public canAttack(tile: TileRef): boolean {
@@ -2021,6 +2064,7 @@ export class PlayerImpl implements Player {
       disconnectSnapshot: this._disconnectSnapshot
         ? { ...this._disconnectSnapshot }
         : null,
+      playable: this._playable,
       // Never assigned until the first PlayerExecution tick; keep that apart
       // from an explicit null.
       largestClusterBoundingBox: box
@@ -2098,6 +2142,7 @@ export class PlayerImpl implements Player {
     this._disconnectSnapshot = s.disconnectSnapshot
       ? { ...s.disconnectSnapshot }
       : null;
+    this._playable = s.playable;
     this.lastSentUpdate = undefined;
     const box = s.largestClusterBoundingBox;
     this.largestClusterBoundingBox = box
@@ -2113,7 +2158,11 @@ export class PlayerImpl implements Player {
 
 export const PlayerSnapshot = snapshotType({
   name: "Player",
-  version: 1,
+  version: 2,
+  migrations: {
+    // v1 had no scenario nations, so none was playable.
+    1: (d) => ({ ...d, playable: false }),
+  },
   schema: z.object({
     smallID: zInt(),
     info: PlayerInfoSchema,
@@ -2172,6 +2221,7 @@ export const PlayerSnapshot = snapshotType({
         wasAlive: z.boolean(),
       })
       .nullable(),
+    playable: z.boolean(),
     largestClusterBoundingBox: z
       .object({ minX: zInt(), minY: zInt(), maxX: zInt(), maxY: zInt() })
       .nullable()

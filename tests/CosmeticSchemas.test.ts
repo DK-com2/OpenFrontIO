@@ -1391,6 +1391,26 @@ describe("CosmeticsSchema lobbyQueue pricing", () => {
   });
 });
 
+describe("CosmeticsSchema mapBoost pricing", () => {
+  it("parses the mapBoost config block", () => {
+    const result = CosmeticsSchema.safeParse({
+      patterns: {},
+      flags: {},
+      mapBoost: { priceHard: 3 },
+    });
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.data.mapBoost?.priceHard).toBe(3);
+  });
+
+  it("parses a cosmetics.json without mapBoost (older API)", () => {
+    const result = CosmeticsSchema.safeParse({ patterns: {}, flags: {} });
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.data.mapBoost).toBeUndefined();
+  });
+});
+
 describe("Cosmetic pack schemas", () => {
   const base = { patterns: {}, flags: {} };
   const starter = {
@@ -1448,5 +1468,68 @@ describe("Cosmetic pack schemas", () => {
       CosmeticPackSchema.safeParse({ ...starter, displayName: undefined })
         .success,
     ).toBe(false);
+  });
+});
+
+describe("Starter pack schemas", () => {
+  const base = { patterns: {}, flags: {} };
+  const starterPack = {
+    name: "starter_pack",
+    displayName: "Starter Pack",
+    rarity: "common",
+    currency: "hard",
+    amount: 500,
+    bonusAmount: 0,
+    product: null,
+    items: [
+      { type: "flag", name: "pirate" },
+      { type: "pattern", name: "camo", colorPalette: "red" },
+    ],
+  };
+
+  it("a catalogue without starterPacks parses", () => {
+    const parsed = CosmeticsSchema.parse(base);
+    expect(parsed.starterPacks).toBeUndefined();
+  });
+
+  it("parses a starter pack with its items and percentOff", () => {
+    const parsed = CosmeticsSchema.parse({
+      ...base,
+      starterPacks: { starter_pack: { ...starterPack, percentOff: 40 } },
+    });
+    expect(parsed.starterPacks?.starter_pack.items).toHaveLength(2);
+    expect(parsed.starterPacks?.starter_pack.percentOff).toBe(40);
+  });
+
+  it.each([
+    [10, 10],
+    [100, undefined],
+    [10.5, undefined],
+  ])("reads a percentOff of %s as %s", (sent, read) => {
+    const parsed = CosmeticsSchema.parse({
+      ...base,
+      starterPacks: { starter_pack: { ...starterPack, percentOff: sent } },
+    });
+    expect(parsed.starterPacks?.starter_pack).toBeDefined();
+    expect(parsed.starterPacks?.starter_pack.percentOff).toBe(read);
+  });
+
+  it("reads a percentOff below 10 as absent without dropping the pack", () => {
+    const parsed = CosmeticsSchema.parse({
+      ...base,
+      starterPacks: { starter_pack: { ...starterPack, percentOff: 5 } },
+    });
+    expect(parsed.starterPacks?.starter_pack.percentOff).toBeUndefined();
+  });
+
+  it("one unreadable starter pack is dropped and the catalogue still parses", () => {
+    const parsed = CosmeticsSchema.parse({
+      ...base,
+      starterPacks: {
+        starter_pack: starterPack,
+        empty: { ...starterPack, name: "empty", items: [] },
+      },
+    });
+    expect(Object.keys(parsed.starterPacks ?? {})).toEqual(["starter_pack"]);
   });
 });

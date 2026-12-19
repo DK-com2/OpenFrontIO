@@ -15,6 +15,7 @@ vi.mock("../../src/client/Api", () => ({
 vi.mock("../../src/client/Cosmetics", () => ({
   broadcastFreshUserMe: vi.fn(async () => {}),
   invalidateCosmetics: vi.fn(),
+  resumePendingPurchase: vi.fn(async () => false),
 }));
 
 vi.mock("../../src/client/InGameModal", () => ({
@@ -36,6 +37,7 @@ import {
   invalidateCosmetics,
 } from "../../src/client/Cosmetics";
 import { showInGameAlert } from "../../src/client/InGameModal";
+import { PURCHASE_REFUSED } from "../../src/client/PurchaseRefused";
 import {
   InlineCheckoutSession,
   stripeInlineAvailable,
@@ -185,6 +187,79 @@ describe("inline-checkout wallet row", () => {
     expect(el.querySelector("button")).toBeTruthy();
   });
 
+  // A Plutonium top-up for an item remembered from the end screen reloads
+  // straight away onto the purchase landing, marked resume: after the
+  // reload the landing runs the resume (which opens the Store on the item,
+  // waits for the Plutonium, can be cancelled, and never opens mid-game).
+  // Nothing waits before the reload.
+  const remember = () =>
+    sessionStorage.setItem(
+      "openfront-pending-purchase",
+      JSON.stringify({
+        player: "p1",
+        key: "cardBackground:bg_x",
+        at: Date.now(),
+      }),
+    );
+
+  it("a top-up for a remembered item reloads at once onto the resume landing", async () => {
+    remember();
+    const { resumePendingPurchase } =
+      await import("../../src/client/Cosmetics");
+    vi.mocked(resumePendingPurchase).mockClear();
+    const order: string[] = [];
+    // replaceState, not a hash assignment: no hashchange, so no landing
+    // runs before the reload.
+    const replace = vi
+      .spyOn(history, "replaceState")
+      .mockImplementation((_s, _t, url) => {
+        order.push(`replace:${String(url)}`);
+      });
+    reloadMock.mockImplementation(() => order.push("reload"));
+    const { session, express } = fakeSession();
+    createMock.mockResolvedValue(session);
+    await renderComponent();
+    express.fire("confirm", { paymentFailed: vi.fn() });
+    await vi.waitFor(() => expect(reloadMock).toHaveBeenCalled());
+    expect(order).toEqual([
+      expect.stringMatching(
+        /^replace:.*#purchase-completed\?status=true&type=currency_pack&resume=1$/,
+      ),
+      "reload",
+    ]);
+    replace.mockRestore();
+    // No waiting before the reload: the resume runs after it.
+    expect(resumePendingPurchase).not.toHaveBeenCalled();
+    sessionStorage.clear();
+  });
+
+  it("nothing remembered: reloads as before, URL untouched", async () => {
+    sessionStorage.clear();
+    const replace = vi.spyOn(history, "replaceState");
+    const { session, express } = fakeSession();
+    createMock.mockResolvedValue(session);
+    await renderComponent();
+    express.fire("confirm", { paymentFailed: vi.fn() });
+    await vi.waitFor(() => expect(reloadMock).toHaveBeenCalled());
+    expect(replace).not.toHaveBeenCalled();
+    replace.mockRestore();
+  });
+
+  it("a subscription checkout never resumes an end-screen item", async () => {
+    remember();
+    const replace = vi.spyOn(history, "replaceState");
+    const { session, express } = fakeSession();
+    createMock.mockResolvedValue(session);
+    const el = await renderComponent();
+    el.request = { kind: "subscription_tier", tierName: "gold" } as never;
+    await el.updateComplete;
+    express.fire("confirm", { paymentFailed: vi.fn() });
+    await vi.waitFor(() => expect(reloadMock).toHaveBeenCalled());
+    expect(replace).not.toHaveBeenCalled();
+    replace.mockRestore();
+    sessionStorage.clear();
+  });
+
   it("shows wallet errors without opening the modal", async () => {
     const { session, express } = fakeSession();
     session.confirm.mockResolvedValue({
@@ -266,6 +341,82 @@ describe("inline-checkout wallet row", () => {
       ),
     );
     expect(invalidateCosmetics).toHaveBeenCalled();
+    expect(broadcastFreshUserMe).not.toHaveBeenCalled();
+  });
+});
+
+// A refusal that shows our copy of the account is old. The refreshed account
+// can take this tile off the page, and the card form with it, so the message
+// must be an alert of its own and come first.
+describe("inline-checkout refused with refreshAccount", () => {
+  const refused = {
+    kind: "error",
+    message: "store.starter_pack_item_owned",
+    refreshAccount: true,
+    stage: "checkout",
+  } as never;
+
+  function holdAlert(): () => void {
+    let dismiss = () => {};
+    vi.mocked(showInGameAlert).mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        dismiss = () => resolve(true);
+      }) as never,
+    );
+    return () => dismiss();
+  }
+
+  async function expectMessageThenOneRefresh(dismiss: () => void) {
+    const redraw = vi.fn();
+    document.addEventListener(PURCHASE_REFUSED, redraw, { once: true });
+    await vi.waitFor(() =>
+      expect(showInGameAlert).toHaveBeenCalledWith(
+        "store.starter_pack_item_owned",
+      ),
+    );
+    expect(broadcastFreshUserMe).not.toHaveBeenCalled();
+    expect(redraw).not.toHaveBeenCalled();
+    dismiss();
+    await vi.waitFor(() =>
+      expect(broadcastFreshUserMe).toHaveBeenCalledTimes(1),
+    );
+    // The store redraws even if that refresh fails.
+    expect(redraw).toHaveBeenCalledTimes(1);
+    expect(showInGameAlert).toHaveBeenCalledTimes(1);
+  }
+
+  it("wallet: releases the sheet, says why, then refreshes the account once", async () => {
+    const { session, express } = fakeSession();
+    session.confirm.mockResolvedValue(refused);
+    createMock.mockResolvedValue(session);
+    await renderComponent();
+    const dismiss = holdAlert();
+
+    const paymentFailed = vi.fn();
+    express.fire("confirm", { paymentFailed });
+    await expectMessageThenOneRefresh(dismiss);
+    expect(paymentFailed).toHaveBeenCalled();
+    expect(session.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("card: closes the form, says why, then refreshes the account once", async () => {
+    const { session, payment } = fakeSession();
+    session.confirm.mockResolvedValue(refused);
+    createMock.mockResolvedValue(session);
+    const el = await renderComponent();
+    const dismiss = holdAlert();
+
+    el.querySelector<HTMLButtonElement>(".purchase-sparkle-btn")!.click();
+    await vi.waitFor(() => expect(payment.mount).toHaveBeenCalled());
+    payment.fire("ready", {});
+    await el.updateComplete;
+    [...document.body.querySelectorAll("button")]
+      .find((b) => b.textContent!.includes("store.pay_amount"))!
+      .click();
+    await expectMessageThenOneRefresh(dismiss);
+    await el.updateComplete;
+    expect(document.body.querySelector("[data-payment-element]")).toBeNull();
+    expect(session.confirm).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -375,6 +526,30 @@ describe("inline-checkout buyer email", () => {
     await renderComponent();
     expect(google.session.createExpressCheckoutElement).toHaveBeenCalledWith({
       emailRequired: false,
+    });
+
+    // So does an Apple login, whose address is often Apple's private relay.
+    document.body.innerHTML = "";
+    const apple = fakeSession();
+    createMock.mockResolvedValue(apple.session);
+    userMeMock.mockResolvedValue({
+      user: { apple: { email: "abc@privaterelay.appleid.com" } },
+    });
+    await renderComponent();
+    expect(apple.session.createExpressCheckoutElement).toHaveBeenCalledWith({
+      emailRequired: false,
+    });
+
+    // But Apple may share no email at all: that account has none to use.
+    document.body.innerHTML = "";
+    const appleNoEmail = fakeSession();
+    createMock.mockResolvedValue(appleNoEmail.session);
+    userMeMock.mockResolvedValue({ user: { apple: {} } });
+    await renderComponent();
+    expect(
+      appleNoEmail.session.createExpressCheckoutElement,
+    ).toHaveBeenCalledWith({
+      emailRequired: true,
     });
   });
 
