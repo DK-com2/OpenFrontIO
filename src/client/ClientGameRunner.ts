@@ -103,10 +103,6 @@ import {
 } from "./UserSettings";
 import { createCanvas } from "./Utils";
 import { GameView, PlayerView } from "./view";
-import {
-  registerExtensionBridge,
-  unregisterExtensionBridge,
-} from "./ExtensionBridge";
 import { WebGLFrameBuilder } from "./WebGLFrameBuilder";
 import { WorkerClient } from "./WorkerClient";
 
@@ -914,7 +910,6 @@ async function createClientGame(
       mapLayerController,
       lobbyConfig.gameStartInfo.visibleAt,
     );
-    registerExtensionBridge(gameView, gameRenderer.transformHandler);
 
     const metrics = new GameMetrics(lobbyConfig.gameID, clientID);
     const health = new GameHealth();
@@ -1341,7 +1336,6 @@ export class ClientGameRunner {
   // releaseTabAttention is false when disposing a runner for a lobby that was
   // already left: its flash (if any) isn't this runner's to clear anymore.
   public stop(releaseTabAttention: boolean = true) {
-    unregisterExtensionBridge();
     if (releaseTabAttention) tabAttention.release();
     if (this.healthTimer !== null) clearInterval(this.healthTimer);
     this.healthTimer = null;
